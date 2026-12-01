@@ -21,3 +21,6 @@ tools/compact_v80_poe_semantic.py text eol=lf
 research/data_quality/20261128_v80_vgit_release/** -text
 research/data_quality/20261128_v80_vgit_release/** whitespace=-blank-at-eof,-blank-at-eol,space-before-tab,cr-at-eol
 "mnt_bot V 8.0 plus.py" whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
+
+# 2026-12-01 V8.0 Sub-A hash-pinned release source
+research/data_quality/20261201_v80_suba_1025_release/readable_source.py text eol=lf

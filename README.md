@@ -25,7 +25,10 @@ The shared production invariants are:
 - Sub-A is one production strategy: MA60/20-day weighted momentum, original
   Top-1 only, `score > 0` and 20-day R2 at least 0.15, with no second-place
   replacement. Its target-volatility layer is 20%/80 days and is capped at
-  0.10x-1.25x; the A-share turnover overlay remains active.
+  0.10x-1.25x. The stock-only turnover overlay uses completed-session
+  amounts. It reduces qualifying stock exposure to zero if the CSI 2000
+  amount is below 102.5% of its MA20 for three sessions or the ChiNext
+  amount is below 102.5% of its MA20 for four sessions.
 - ADK is one production strategy across all ten index pairs, using MA45/20-day
   bias momentum. Its score-hot
   enter/recover/scale rule is 80/40/0x; target volatility is 14%/40 days,
@@ -62,6 +65,7 @@ part of the current production paths.
 ## Main Files
 
 - `mnt_bot V 8.0 plus.py`: current self-contained Poe production bot; upload this file.
+- `tools/compact_v80_poe_semantic.py`: rebuilds the compact upload file from the release's pinned readable source and verifies Python 3.11 AST identity.
 - `tools/prune_v80_poe.py`: idempotent production pruner; removes retired money/position-management queries and unreachable verbose query paths, then verifies Python 3.11 syntax.
 - `tools/build_v80_unified.py`: legacy V7.9-to-V8 bootstrap generator. It predates later direct V8 production changes and must not overwrite the current authority without first synchronizing its transforms.
 - `mnt_bot V 7.9 plus.py`: V7.9 shared host and B7.9 source baseline.

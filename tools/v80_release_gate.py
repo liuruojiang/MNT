@@ -33,7 +33,9 @@ GATES = {
 }
 SELECTORS = tuple(selector for group in GATES.values() for selector in group)
 FIXED_FILES = (
-    'mnt_bot V 8.0 plus.py', 'tools/v80_release_gate.py', 'run_tests.py', 'conftest.py',
+    'mnt_bot V 8.0 plus.py', 'tools/v80_release_gate.py',
+    'tools/compact_v80_poe_semantic.py',
+    'research/data_quality/20261201_v80_suba_1025_release/readable_source.py',
     'tests/test_v80_reporting_repairs_20261015.py', 'mnt_strategy_data_cn.csv', 'mnt_strategy_data_us.csv',
     'research/data_quality/20261106_bond_intraday_acceptance/a_chain/end/native_prices.csv',
     'research/data_quality/20261106_bond_intraday_acceptance/a_chain/end/native_result.pkl',
@@ -111,8 +113,19 @@ def pytest_sessionfinish(session, exitstatus):
 
 def main():
     print('Starting V8.0 release gate (managed test runner; results are stored in its receipt)...', flush=True)
-    code = subprocess.call([sys.executable, '-B', str(ROOT / 'run_tests.py'), '--label', 'v80-release-gate',
-                            '--', '-p', 'tools.v80_release_gate', '-q', '--tb=short', *SELECTORS], cwd=ROOT)
+    options = ['-p', 'tools.v80_release_gate', '-q', '--tb=short', '--disable-warnings', *SELECTORS]
+    candidates = (
+        (Path(r'E:\Codex\Runtime\Python314\python.exe'), Path(r'E:\Codex\test-lifecycle\test_lifecycle.py')),
+        (Path(r'C:\Python314\python.exe'), Path(r'D:\Codex\test-lifecycle\test_lifecycle.py')),
+    )
+    runner = next(((python, script) for python, script in candidates if python.is_file() and script.is_file()), None)
+    if runner is None:
+        command = [sys.executable, '-B', '-m', 'pytest', '-p', 'no:cacheprovider', *options]
+    else:
+        controller, lifecycle = runner
+        command = [str(controller), '-B', str(lifecycle), 'run', '--workspace', str(ROOT),
+                   '--label', 'v80-release-gate', '--pytest', '--', sys.executable, *options]
+    code = subprocess.call(command, cwd=ROOT)
     status = 'OFFLINE_PASS (live Poe acceptance still required)' if code == 0 else 'BLOCKED (check the test receipt)'
     print(f'V8.0 release gate: {status}; exit code={code}', flush=True)
     return code
