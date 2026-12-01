@@ -451,3 +451,60 @@ def test_csindex_amount_rejects_untrusted_raw_response(bot, monkeypatch, fault):
     monkeypatch.setattr(bot.requests.sessions.Session, 'get', lambda *a, **kw: Response())
     with pytest.raises((bot.DataSchemaError, bot.requests.HTTPError)):
         bot._fetch_cn_csindex_amount(bot.CN_SA_VOLUME_ZZ2000_SECID, _max_retries=1)
+
+@pytest.mark.parametrize('reference, accepted', [
+    (509_191_384_172.0, True),
+    (509_191_350_000.0, True),
+    (509_191_349_000.0, False),
+    (None, False),
+])
+def test_cyb_sohu_terminal_rounding_preserves_daily_amount(bot, monkeypatch, reference, accepted):
+    days = bot._expected_cn_sessions('2026-05-01', DAY)
+    sohu = pd.DataFrame({'amount': 50_919_140.0}, index=days)
+    monkeypatch.setattr(bot, '_fetch_cn_sohu_amount', lambda *a, **k: sohu)
+    monkeypatch.setattr(bot, '_fetch_cn_eastmoney_amount', lambda *a, **k: pd.DataFrame())
+    proof = {'0.399006': reference} if reference is not None else {}
+    if accepted:
+        frame, source = bot._fetch_cn_amount_with_fallback('0.399006', 'CYB', expected_date=DAY, final_amounts=proof)
+        assert source == 'Sohu amount'
+        pd.testing.assert_series_equal(frame['amount'], sohu['amount'])
+    else:
+        with pytest.raises(bot.DataUnavailableError, match='does not match the completed session'):
+            bot._fetch_cn_amount_with_fallback('0.399006', 'CYB', expected_date=DAY, final_amounts=proof)
+
+
+@pytest.mark.parametrize('gap_cny', [1_000.0, 16_000.0])
+def test_cyb_terminal_rounding_cannot_resolve_disagreement_at_threshold(bot, monkeypatch, gap_cny):
+    days = bot._expected_cn_sessions('2026-05-01', DAY)
+    amount = pd.Series(48_000_000.0, index=days)
+    amount.iloc[-2] = 46_800_000.0
+    amount.iloc[-1] = 49_200_000.0
+    # Sohu's 20-day ratio is exactly 102.5%; the terminal reference falls below it.
+    assert bot._consecutive_below_amount(amount, 20, 1.025).iloc[-1] == 0
+    monkeypatch.setattr(bot, '_fetch_cn_sohu_amount', lambda *a, **k: amount.to_frame('amount'))
+    monkeypatch.setattr(bot, '_fetch_cn_eastmoney_amount', lambda *a, **k: pd.DataFrame())
+    with pytest.raises(bot.DataUnavailableError, match='does not match the completed session'):
+        bot._fetch_cn_amount_with_fallback('0.399006', 'CYB', expected_date=DAY,
+                                           final_amounts={'0.399006': 492_000_000_000.0 - gap_cny})
+
+
+def test_cyb_eastmoney_keeps_its_existing_terminal_tolerance(bot, monkeypatch):
+    days = bot._expected_cn_sessions('2026-05-01', DAY)
+    monkeypatch.setattr(bot, '_fetch_cn_sohu_amount', lambda *a, **k: pd.DataFrame())
+    eastmoney = pd.DataFrame({'amount': 509_191_400_000.0}, index=days)
+    monkeypatch.setattr(bot, '_fetch_cn_eastmoney_amount', lambda *a, **k: eastmoney)
+    with pytest.raises(bot.DataUnavailableError, match='EastMoney amount'):
+        bot._fetch_cn_amount_with_fallback('0.399006', 'CYB', expected_date=DAY,
+                                           final_amounts={'0.399006': 509_191_384_172.0})
+
+
+@pytest.mark.parametrize('multiplier, divisor, threshold_days', [(4013, 100, 3), (7777778042, 10000, 4)])
+def test_amount_streak_uses_exact_decimal_at_102_5_percent(bot, multiplier, divisor, threshold_days):
+    sessions = bot._expected_cn_sessions('2026-05-01', DAY)[-23:]
+    pattern = [40] * 3 + [42] + [40] * 15 + [39] * 3 + [41]
+    amount = pd.Series([v * multiplier / divisor for v in pattern], index=sessions)
+    for tick, triggers in ((-1, True), (0, False), (1, False)):
+        values = amount.copy()
+        values.iloc[-1] += tick / divisor
+        outcome = bot._suba_amount_rule_frame(values, 20, threshold_days, ratio_threshold=1.025)
+        assert bool(outcome['signal'].iloc[-1]) is triggers

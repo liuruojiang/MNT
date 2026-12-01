@@ -13,9 +13,11 @@ import token
 import tokenize
 
 ROOT=Path(__file__).resolve().parents[1]
-SOURCE=ROOT/'tools/v80_vgit_release_candidate.py'
-OUT=ROOT/'tools/v80_vgit_compact_candidate.py'
-EXPECTED='ee980b865c8abf34867f01bbd7592249a0867eec51dc4ab351dbf654db71a8f5'
+SOURCE=ROOT/'research/data_quality/20261201_v80_suba_1025_release/readable_source.py'
+OUT=ROOT/'outputs/v80_suba_1025_compact_candidate.py'
+EXPECTED='a37ab08b27d67db3ac1a01e5f3750e94e0f1628b9ade899baaab3af552c8aa68'
+VGIT_SOURCE=ROOT/'research/data_quality/20261128_v80_vgit_release/readable_source.py'
+VGIT_EXPECTED='ee980b865c8abf34867f01bbd7592249a0867eec51dc4ab351dbf654db71a8f5'
 HEADER='# poe: name=Strategy-Signal-V80\n# poe: privacy_shield=half\n'
 
 
@@ -128,14 +130,27 @@ def compact(text):
     return result
 
 
-def main(source=SOURCE,out=OUT):
-    if source==SOURCE and not source.exists():
-        source=ROOT/'research/data_quality/20261128_v80_vgit_release/readable_source.py'
-    raw=source.read_bytes(); assert hashlib.sha256(raw).hexdigest()==EXPECTED
-    text=raw.decode('utf8'); result=compact(text); out.write_text(result,encoding='utf8',newline='\n')
-    report=dict(source_sha256=EXPECTED,compact_sha256=hashlib.sha256(out.read_bytes()).hexdigest(),source_bytes=len(raw),compact_bytes=out.stat().st_size,compact_json_utf8=len(json.dumps(result,ensure_ascii=False).encode()),compact_json_ascii=len(json.dumps(result,ensure_ascii=True).encode()),ast_equal=True,python_311_parse=True)
-    print(json.dumps(report,indent=2))
+def main(source=SOURCE, out=OUT, expected_sha256=None):
+    expected = expected_sha256 or (VGIT_EXPECTED if source.resolve() == VGIT_SOURCE else EXPECTED)
+    raw = source.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f'Readable source does not match the expected SHA-256: {source}')
+    text = raw.decode('utf8')
+    result = compact(text)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(result, encoding='utf8', newline='\n')
+    report = dict(source_sha256=expected, compact_sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
+                  source_bytes=len(raw), compact_bytes=out.stat().st_size,
+                  compact_json_utf8=len(json.dumps(result, ensure_ascii=False).encode()),
+                  compact_json_ascii=len(json.dumps(result, ensure_ascii=True).encode()),
+                  ast_equal=True, python_311_parse=True)
+    print(json.dumps(report, indent=2))
 
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('--source',type=Path,default=SOURCE);p.add_argument('--out',type=Path,default=OUT);a=p.parse_args();main(a.source,a.out)
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('--source', type=Path, default=SOURCE)
+    p.add_argument('--out', type=Path, default=OUT)
+    p.add_argument('--expected-source-sha256')
+    a = p.parse_args()
+    main(a.source, a.out, a.expected_source_sha256)
