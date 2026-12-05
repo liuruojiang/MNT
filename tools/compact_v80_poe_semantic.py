@@ -96,7 +96,15 @@ def collapse_trivial_suites(text):
 
 
 def compact(text):
-    before=tree(text)
+    lines = text.splitlines()
+    if lines[:2] != HEADER.splitlines() or [line for line in lines if line.startswith('# poe:')] != HEADER.splitlines():
+        raise ValueError('The V8.0 compactor requires the Strategy-Signal-V80 Poe header')
+    parsed = ast.parse(text, feature_version=(3, 11), type_comments=True)
+    classes = [node.name for node in parsed.body if isinstance(node, ast.ClassDef)]
+    entrypoint = ast.parse("if __name__ == '__main__':\n    CombinedStrategyV80().run()").body[0]
+    if classes.count('CombinedStrategyV80') != 1 or ast.dump(parsed.body[-1]) != ast.dump(entrypoint):
+        raise ValueError('The V8.0 compactor requires the guarded CombinedStrategyV80 entrypoint')
+    before=ast.dump(parsed, include_attributes=False)
     tokens=list(tokenize.generate_tokens(io.StringIO(text).readline))
     level=0; pairs=[]
     for t in tokens:
