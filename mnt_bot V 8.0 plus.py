@@ -1897,7 +1897,7 @@ def _verify_kmlm_suffix_factor_basis(dates,quote,adjusted,defer_missing=False):
     Tiingo divCash/splitFactor and Yahoo events were compared through 2026-10-23.
     Accept either verified vendor amount, retaining its own factor convention.
     An unknown new action requires renewed source evidence rather than scaling.
-    """;positions=np.flatnonzero(dates>=pd.Timestamp('2022-12-28'))
+    """;positions=np.flatnonzero((dates>=pd.Timestamp('2022-12-28'))&(dates<_US_CASH_GUARD_START))
  try:raw=np.asarray([quote['close'][i]for i in positions],dtype=float);adj=np.asarray([adjusted[i]for i in positions],dtype=float)
  except(KeyError,IndexError,TypeError,ValueError)as exc:raise VerifiedDataRepairConflict('KMLM suffix factor schema invalid')from exc 
  valid=np.isfinite(raw)&np.isfinite(adj)&(raw>0)&(adj>0);missing_pair=np.isnan(raw)&np.isnan(adj)
@@ -1970,8 +1970,303 @@ def _vgit_volume_value(value):
  return number if np.isfinite(number)and number>=0 and number.is_integer()else np.nan 
 
 
+
+_US_CASH_GUARD_START=pd.Timestamp('2026-12-03');_US_CASH_NASDAQ_TTL=300;_US_CASH_OVERNIGHT_JUMP=0.08;_US_CASH_SESSION_JUMP=0.15;_US_CASH_ACTION_CACHE={};_US_CASH_EXCHANGE_HISTORY={};_US_CASH_ORDINARY_MOVES=set();_US_CASH_ACTION_LOCK=threading.Lock();_US_VERIFIED_CASH_EVENTS={
+('PDBC',pd.Timestamp('2026-12-03')):(
+4.48708,pd.Timestamp('2026-12-02'),(18.01,17.95),(13.372,13.38)),
+};_US_VERIFIED_ORDINARY_DROPS={
+('IBIT',pd.Timestamp('2026-12-03')):(
+pd.Timestamp('2026-12-02'),((33.61,33.72),(29.835,29.67))),
+}
+
+
+def _nasdaq_etf_cash_history(ticker):
+ now=time.monotonic()
+ with _US_CASH_ACTION_LOCK:
+  prior=_US_CASH_ACTION_CACHE.get(ticker)
+  if prior and now-prior[0]<_US_CASH_NASDAQ_TTL:return prior[1]
+ url=f'https://api.nasdaq.com/api/quote/{ticker}/dividends';headers={
+ 'Accept':'application/json',
+ 'Origin':'https://www.nasdaq.com',
+ 'Referer':f'https://www.nasdaq.com/market-activity/etf/{ticker.lower()}/dividend-history',
+ 'User-Agent':_session.headers['User-Agent'],
+ }
+ try:
+  response=requests.get(url,params={'assetclass':'etf'},headers=headers,
+  timeout=(3,6),allow_redirects=False)
+  if response.status_code!=200:raise ValueError('Bad Nasdaq response status')
+  payload=response.json()
+  if payload['status']['rCode']!=200:raise ValueError('Bad Nasdaq result status')
+  data=payload['data']
+  if data.get('symbol',ticker)!=ticker or 'dividends'not in data:raise ValueError('Wrong Nasdaq history')
+  table=data['dividends'];rows=[]if table is None else table['rows']
+  if rows is None:rows=[]
+  if not isinstance(rows,list):raise ValueError('Invalid Nasdaq history rows')
+  events={}
+  for row in rows:
+   try:date=pd.Timestamp(datetime.strptime(row['exOrEffDate'],'%m/%d/%Y'))
+   except(KeyError,TypeError,ValueError,OverflowError):events[None]=None;continue 
+   if date<_US_CASH_GUARD_START:continue 
+   if date in events or row.get('type')!='Cash'or row.get('currency')!='USD':events[date]=None;continue 
+   try:events[date]=_verified_tail_number(row['amount'],nasdaq=True)
+   except(KeyError,TypeError,ValueError,OverflowError):events[date]=None 
+ except(requests.RequestException,ValueError,TypeError,KeyError,AttributeError,OverflowError):return None 
+ with _US_CASH_ACTION_LOCK:_US_CASH_ACTION_CACHE[ticker]=time.monotonic(),events 
+ return events 
+
+
+def _yahoo_etf_cash_events(events,first,last):
+ cash,gains,splits={},{},{};ambiguous_cash,unknown_splits=set(),set()
+ for kind,target in(('dividends',cash),('capitalGains',gains),('splits',splits)):
+  records=events.get(kind,{});is_split=kind=='splits'
+  if not isinstance(records,dict):
+   if is_split:unknown_splits.add(last);continue 
+   raise ValueError('Yahoo cash events are not a mapping')
+  for event in records.values():
+   try:stamp=_verified_tail_number(event['date']);date=pd.Timestamp(stamp,unit='s',tz='UTC').tz_convert('America/New_York').tz_localize(None).normalize()
+   except(KeyError,TypeError,ValueError,OverflowError):
+    if not is_split:raise 
+    unknown_splits.add(last);continue 
+   if date<first:continue 
+   ambiguous=unknown_splits if is_split else ambiguous_cash 
+   if date in target:ambiguous.add(date)
+   try:
+    if is_split:numerator=_verified_tail_number(event['numerator']);denominator=_verified_tail_number(event['denominator']);target[date]=_verified_tail_number(denominator/numerator)
+    else:target[date]=_verified_tail_number(event['amount'])
+   except(KeyError,TypeError,ValueError,OverflowError):ambiguous.add(date)
+ return cash,gains,{day:ratio for day,ratio in splits.items()if day not in unknown_splits},ambiguous_cash,unknown_splits 
+
+
+def _prefix_cash_factor_fault(dates,raw_close,adjusted,cash,gains,ambiguous,unchecked_before):
+ """A supported cash event applies uniformly to the entire earlier adjusted prefix."""
+ if not len(dates)or dates[0]>=unchecked_before:return None 
+ for i in range(1,dates.searchsorted(unchecked_before)):
+  day=dates[i];prior,current=raw_close[i-1:i+1];old_adj,new_adj=adjusted[i-1:i+1]
+  if not all(np.isfinite((prior,current,old_adj,new_adj))):continue 
+  ratio=(old_adj/prior)/(new_adj/current)
+  if abs(ratio-1.0)<=2e-6:continue 
+  amounts=[a for a in(cash.get(day),gains.get(day))if a is not None]
+  if len(amounts)==2:amounts.append(sum(amounts))
+  implied=prior*(1-ratio)
+  if day in ambiguous or not any(abs(implied-amount)<=max(0.001,amount*.001)for amount in amounts):return day 
+ return None 
+
+
+def _us_cash_quote_fault(ticker,date,before,raw_open,raw_close,pinned,share_scale=1.0):
+ days=[before,date]
+ if pinned is not None:
+  _,pinned_before,prior,current=pinned 
+  if pinned_before!=before:return date 
+  anchors=np.array([prior,current])
+ else:
+  try:quotes=_fetch_us_nasdaq_history(ticker,before,date,require_identity=True);anchors=quotes.reindex(days)[['open','close']].to_numpy(dtype=float)
+  except(_DATA_FETCH_ERRORS+(TypeError,KeyError,IndexError,OverflowError)):return date 
+ return _cash_anchor_fault(np.column_stack((raw_open,raw_close)),anchors,share_scale,days)
+
+
+def _matches_us_cash_guard_quotes(raw_open,raw_close,anchors,*,atol=0.00501):
+ raw=np.column_stack((raw_open,raw_close));return bool(np.all(np.isfinite(anchors))and np.all(anchors>0)
+ and np.allclose(raw,anchors,rtol=0,atol=atol))
+
+
+def _cash_price_vector(values):
+ prices,invalid=[],[]
+ for pos,value in enumerate(values):
+  try:prices.append(np.nan if value is None or pd.isna(value)else _verified_tail_number(value))
+  except(TypeError,ValueError,OverflowError):prices.append(np.nan);invalid.append(pos)
+ return np.array(prices),invalid 
+
+
+def _cash_share_scale(splits,day):return float(np.prod([ratio for split_day,ratio in splits.items()if split_day>day]))
+
+
+def _cash_anchor_fault(raw,anchors,share_scale,days,*,full_span=False):
+ scales=np.broadcast_to(share_scale,(len(days),))[:,None];expected=anchors*scales;usable=np.isfinite(raw)&(raw>0);verified=np.isfinite(expected)&(expected>0);conflict=usable&verified&~np.isclose(raw,expected,rtol=0,atol=.00501*scales);complete=(usable&verified).all(axis=1);mismatches=np.flatnonzero(conflict.any(axis=1)|(~complete if full_span else False))
+ if len(mismatches):return days[mismatches[0]]
+ if not complete.all():return days[-1]
+ return None 
+
+
+def _cash_exchange_history(ticker,first,last):
+ """Retrieve as-traded Nasdaq prices in bounded chunks, retaining the time basis.""";monotonic=time.monotonic()
+ with _US_CASH_ACTION_LOCK:
+  cached=_US_CASH_EXCHANGE_HISTORY.get(ticker)
+  if cached and cached[1]<=first and cached[2]>=last and monotonic-cached[0]<_US_CASH_NASDAQ_TTL:return cached[3].loc[first:last]
+ ranges=[];start=first 
+ while start<=last:end=min(start+pd.DateOffset(years=8),last);ranges.append(_fetch_us_nasdaq_history(ticker,start,end,require_identity=True));start=end+pd.Timedelta(days=1)
+ result=pd.concat(ranges)
+ with _US_CASH_ACTION_LOCK:_US_CASH_EXCHANGE_HISTORY[ticker]=monotonic,first,last,result 
+ return result 
+
+
+def _independent_split_ratio(ticker,before,day):
+ try:
+  tiingo,_=_us_verified_tail_sources(ticker,pd.DatetimeIndex([before,day]));prior,current=tiingo 
+  for row,expected in((prior,before),(current,day)):
+   stamp=pd.Timestamp(row['date'])
+   if stamp.tzinfo is None or stamp.utcoffset()!=timedelta(0)or stamp.tz_localize(None)!=expected:return None 
+   if row.get('ticker',ticker)!=ticker or row.get('symbol',ticker)!=ticker:return None 
+  return 1/_verified_tail_number(current['splitFactor'])
+ except(_DATA_FETCH_ERRORS+(TypeError,AttributeError,KeyError,OverflowError)):return None 
+
+
+def _verified_us_split_basis(ticker,dates,raw,splits,first,provisional_day):
+ """A split changes the share basis for the whole chart, not just its local seam.""";legacy={day:ratio for day,ratio in splits.items()if day<first};recent={day:ratio for day,ratio in splits.items()if first<=day<=dates[-1]}
+ if not recent:return legacy,legacy,None 
+ latest=max(recent);check_dates=dates[:-1]if dates[-1].date().isoformat()==provisional_day else dates 
+ if not len(check_dates):return legacy,legacy,(dates[0],'拆股后缺少可核实的历史股数基准')
+ try:
+  exchange=_cash_exchange_history(ticker,check_dates[0],check_dates[-1])
+  if exchange.index.has_duplicates:raise ValueError('Duplicate split price anchors')
+  new_basis={**legacy,**recent};archive=exchange.reindex(check_dates)[['open','close']].to_numpy(dtype=float);scales=[_cash_share_scale(new_basis,day)for day in check_dates];bad_raw=_cash_anchor_fault(raw[:len(check_dates)],archive,scales,check_dates,full_span=True);confirmed={}
+  for day,ratio in sorted(recent.items()):
+   pos=dates.searchsorted(day)
+   if(pos==0 or pos>=len(dates)or dates[pos]!=day or provisional_day==day.date().isoformat()
+   or _expected_ticker_ohlc_index(ticker,dates[pos-1],day).tolist()!=[dates[pos-1],day]):break 
+   independent=_independent_split_ratio(ticker,dates[pos-1],day)
+   if independent is None or not np.isclose(independent,ratio,rtol=1e-5,atol=0):break 
+   confirmed[day]=ratio 
+  certified={**legacy,**confirmed};all_confirmed=confirmed.keys()==recent.keys()
+  if all_confirmed and bad_raw is None:return new_basis,certified,None 
+
+
+
+  stop=dates.searchsorted(latest);earlier_basis={day:ratio for day,ratio in new_basis.items()if day<latest};scales=[_cash_share_scale(earlier_basis,day)for day in dates[:stop]]
+  if stop and earlier_basis.keys()<=certified.keys()and _cash_anchor_fault(
+  raw[:stop],archive[:stop],scales,dates[:stop],full_span=True)is None:return earlier_basis,certified,(latest,'拆股后换股基准尚未核实')
+  if not all_confirmed:return legacy,certified,(dates[0],'无法独立核实拆股及受影响的历史股数基准')
+  return new_basis,certified,(bad_raw,'拆股影响的历史原始价格与独立序列不符')
+ except(_DATA_FETCH_ERRORS+(TypeError,KeyError,IndexError,OverflowError)):return legacy,legacy,(dates[0],'缺少可覆盖拆股前历史的独立原始行情')
+
+
+def _unknown_split_fault(ticker,dates,raw,splits,day):
+ """A malformed split may have rewritten quotes before its own effective date.""";prefix=dates[dates<day]
+ if not len(prefix):return day,'Yahoo 拆股记录有歧义'
+ try:independent=_cash_exchange_history(ticker,prefix[0],prefix[-1]);prices=independent.reindex(prefix)[['open','close']].to_numpy(dtype=float);scales=[_cash_share_scale(splits,prior)for prior in prefix];earliest=_cash_anchor_fault(raw[:len(prefix)],prices,scales,prefix,full_span=True)
+ except(_DATA_FETCH_ERRORS+(TypeError,KeyError,IndexError,OverflowError)):earliest=prefix[0]
+ if earliest is not None:return earliest,'Yahoo 拆股有歧义且此前历史股数基准无法核实'
+ return day,'Yahoo 拆股记录有歧义'
+
+
+def _us_cash_price_jump(prior,opening,current):
+ return np.isfinite(prior)and prior>0 and(
+ (np.isfinite(opening)and abs(opening/prior-1)>=_US_CASH_OVERNIGHT_JUMP)
+ or(np.isfinite(current)and abs(current/prior-1)>=_US_CASH_SESSION_JUMP))
+
+
+def _verify_us_ordinary_price_jump(ticker,before,date,raw_open,raw_close,adjusted):
+ """Release a genuine price gap only after independent raw and total-return checks."""
+ if not np.all(np.isfinite(raw_open)):return False 
+ frozen=_US_VERIFIED_ORDINARY_DROPS.get((ticker,date))
+ if frozen and frozen[0]==before and _matches_us_cash_guard_quotes(
+ raw_open,raw_close,np.array(frozen[1])):return True 
+ key=(ticker,before,date,*raw_open,*raw_close,float(adjusted[1]/adjusted[0]))
+ with _US_CASH_ACTION_LOCK:
+  if key in _US_CASH_ORDINARY_MOVES:return True 
+ dates=pd.DatetimeIndex([before,date]);primary={day.date().isoformat():{'open':opening,'close':closing}
+ for day,opening,closing in zip(dates,raw_open,raw_close)}
+ try:
+  tiingo,nasdaq=_us_verified_tail_sources(ticker,dates);verified,_=_us_verified_tail_prices(ticker,dates,tiingo,nasdaq,primary);alt=verified['close'].to_numpy(dtype=float)
+  if not np.isclose(alt[1]/alt[0],adjusted[1]/adjusted[0],rtol=1e-5,atol=0):return False 
+ except _DATA_FETCH_ERRORS:return False 
+ with _US_CASH_ACTION_LOCK:_US_CASH_ORDINARY_MOVES.add(key)
+ return True 
+
+
+def _guard_us_etf_cash(ticker,dates,quote,adjusted,events,provisional_day=None,*,ordinary_moves=()):
+ """Verify post-cutover cash and the adjustment basis of any affected history.""";clock=_bj_naive_to_utc(beijing_now()).astimezone(ZoneInfo('America/New_York'));current_day=pd.Timestamp(clock.date())
+ if ticker=='BTC-USD'or ticker not in US_ALL_TICKERS or current_day<_US_CASH_GUARD_START:return adjusted,{}
+ first=max(dates[0],_US_CASH_GUARD_START);last=dates[-1];completed_close=_latest_us_required_close_date();required=max(last,completed_close)
+
+ if _is_us_market_session(current_day):required=max(required,current_day)
+ if required<first:return adjusted,{}
+ nasdaq=_nasdaq_etf_cash_history(ticker);undated_reference=nasdaq is not None and None in nasdaq;status=('unavailable'if nasdaq is None else 'invalid_date'if undated_reference else 
+ 'available'if nasdaq else 'no_listed_events');basis={'nasdaq_status':status,'repairs':[]}
+ try:
+  yahoo,gains,splits,ambiguous,unknown_splits=_yahoo_etf_cash_events(events,dates[0],required);raw_close,invalid_close=_cash_price_vector(quote['close']);raw_open,invalid_open=_cash_price_vector(quote.get('open',[None]*len(dates)));prices,invalid_adjusted=_cash_price_vector(adjusted)
+  if len(raw_close)!=len(dates)or len(raw_open)!=len(dates)or len(prices)!=len(dates):raise ValueError('Unaligned Yahoo prices')
+ except(AttributeError,TypeError,ValueError,OverflowError,KeyError):basis['issue']=(dates[0],'Yahoo 公司行动或价格结构无法定位及核验');return adjusted,basis 
+
+ faults={dates[i]:'Yahoo 公司行动或价格字段无法核验'
+ for i in invalid_open+invalid_close+invalid_adjusted};raw=np.column_stack((raw_open,raw_close));missing_splits={day for day in splits if first<=day<=required and day not in dates};observed_splits={day:ratio for day,ratio in splits.items()if day<=last};effective_splits,certified_splits,split_issue=_verified_us_split_basis(
+ ticker,dates,raw,observed_splits,first,provisional_day)
+ if split_issue:faults.setdefault(*split_issue)
+ pending_split=min((day for day in unknown_splits|missing_splits if first<=day<=required),default=None)
+ if pending_split is not None:faults.setdefault(*_unknown_split_fault(ticker,dates,raw,effective_splits,pending_split))
+ announced_split=min((day for day in splits.keys()|unknown_splits if day>required),default=None)
+ if announced_split is not None:
+  confirmed=dates[:dates.searchsorted(completed_close,side='right')];split_fault=_unknown_split_fault(ticker,confirmed,raw,effective_splits,announced_split)
+  if split_fault[0]<announced_split:faults.setdefault(*split_fault)
+ basis['verified_splits']=effective_splits;pinned={day:event for(asset,day),event in _US_VERIFIED_CASH_EVENTS.items()
+ if asset==ticker and first<=day<=required};nominal,ambiguous_reference={},set()
+ for day,amount in(nasdaq or{}).items():
+  if day is not None and first<=day<=required:
+   if amount is None:ambiguous_reference.add(day);faults.setdefault(day,'Nasdaq 同日现金分配记录有歧义')
+   else:nominal[day]=amount 
+ if undated_reference:faults.setdefault(first,'Nasdaq 现金分配记录缺少可核实日期')
+ share_scales={day:_cash_share_scale(effective_splits,day)for day in nominal.keys()|pinned.keys()};reference={day:amount*share_scales[day]for day,amount in nominal.items()}
+ for day,event in pinned.items():
+  amount=event[0];on_yahoo_basis=amount*share_scales[day];known_units=[amount]
+  for split_day,ratio in sorted(certified_splits.items()):
+   if split_day>day:known_units.append(known_units[-1]*ratio)
+  if day in nominal and min(abs(nominal[day]-value)for value in known_units)>0.001:faults[day]='Nasdaq 与已核实分红金额冲突'
+  reference[day]=on_yahoo_basis 
+
+ cash={day:amount for day,amount in yahoo.items()if day>=first};cash.update(reference);required_events={day for day in cash.keys()|gains.keys()|splits.keys()|ambiguous|ambiguous_reference 
+ if first<=day<=required};announced_cash=any(day is not None and day>required 
+ for day in yahoo.keys()|gains.keys()|ambiguous|(nasdaq or{}).keys());basis['action_days']=tuple(sorted(required_events|set(faults)));offset=max(0,int(dates.searchsorted(first))-1);sessions=_expected_ticker_ohlc_index(ticker,dates[offset],required)
+ for day in required_events.difference(dates):faults.setdefault(day,'已知公司行动日缺少 Yahoo 日线')
+ for day in required_events.difference(sessions):faults.setdefault(day,'公司行动日期不属于美股交易日')
+
+
+ if ticker!='KMLM'and(required_events or pending_split is not None or undated_reference 
+ or announced_cash or announced_split is not None):
+  prefix_fault=_prefix_cash_factor_fault(dates,raw_close,prices,yahoo,gains,ambiguous,first)
+  if prefix_fault is not None:faults[prefix_fault]='除息前复权序列存在未核实的因子接缝'
+
+
+ for day in sorted(set(reference).intersection(dates)):
+  if faults and day>min(faults):break 
+  i=dates.get_loc(day)
+  if i==0 or provisional_day==day.date().isoformat():faults.setdefault(day,'分红日缺少连贯的已确认开收盘');continue 
+  before=dates[i-1]
+  if _expected_ticker_ohlc_index(ticker,before,day).tolist()!=[before,day]:faults.setdefault(day,'分红日缺少相邻交易日锚点');continue 
+  bad_day=_us_cash_quote_fault(ticker,day,before,raw_open[i-1:i+1],
+  raw_close[i-1:i+1],pinned.get(day),share_scales[day])
+  if bad_day is not None:faults.setdefault(bad_day,'分红锚点与 Nasdaq 同品种已确认开收盘冲突或缺失')
+ first_fault=min(faults,default=None);basis['raw_close_tail']={d:float(value)for d,value in zip(dates[-3:],raw_close[-3:])
+ if np.isfinite(value)};corrected=list(adjusted)
+ for i in range(max(1,int(dates.searchsorted(first))),len(dates)):
+  date=dates[i]
+  if first_fault is not None and date>=first_fault:break 
+  before=dates[i-1];expected_position=sessions.searchsorted(date);adjacent=expected_position>0 and sessions[expected_position-1]==before;prior,current=raw_close[i-1:i+1];adjusted_pair=prices[i-1:i+1];opening=raw_open[i];material=_us_cash_price_jump(prior,opening,current);has_prices=np.all(np.isfinite([prior,current,*adjusted_pair]));implied=prior*(1-(adjusted_pair[0]/prior)/(adjusted_pair[1]/current))if has_prices else np.nan;known_cash=cash.get(date);tolerance=max(0.001,0.001*(known_cash or 0));provisional=provisional_day==date.strftime('%Y-%m-%d');conflict=None 
+  if date in ambiguous or(date in splits and(known_cash is not None or date in gains or not adjacent or 
+  not has_prices or material or abs(implied)>tolerance)):conflict='合并或无法核实的拆股及现金分配'
+  elif date in splits:continue 
+  elif known_cash is None:
+   ordinary=(material and adjacent and has_prices and abs(implied)<=1e-4 and not provisional 
+   and(date in ordinary_moves or _verify_us_ordinary_price_jump(
+   ticker,before,date,raw_open[i-1:i+1],raw_close[i-1:i+1],adjusted_pair)))
+   if date in gains or(not ordinary and(material or(np.isfinite(implied)and abs(implied)>tolerance))):conflict='异常价格跳变或复权因子变化，缺少可核实的公司行动或行情证据'
+  elif not adjacent or not has_prices or known_cash>=prior:conflict='公司行动缺少连续且有效的原价和复权锚点'
+  elif date in reference and(date in yahoo or date in gains)and abs(
+  yahoo.get(date,0.0)+gains.get(date,0.0)-known_cash)>tolerance:conflict='Yahoo 列示的现金分配组成与 Nasdaq 总额不符'
+  elif date not in reference:
+   if date in gains or abs(implied-known_cash)>tolerance or material:conflict='分红或异常跳变缺少独立金额佐证'
+  elif abs(implied-known_cash)>tolerance:
+   if abs(implied)>1e-4:conflict='分红金额与复权因子不符，无法确认整笔漏复权'
+   else:
+    scale=(1-known_cash/prior)/(1-implied/prior);corrected[:i]=[float(value)*scale if value is not None and pd.notna(value)else value 
+    for value in corrected[:i]];basis['repairs'].append({'date':date.date().isoformat(),'cash':known_cash,
+    'factor':scale,'source':'Nasdaq'})
+  if conflict:basis['issue']=(date,conflict);break 
+ if dates[0]in required_events:faults.setdefault(dates[0],'公司行动缺少前一交易日锚点');first_fault=min(faults)
+ if first_fault is not None and('issue'not in basis or first_fault<basis['issue'][0]):basis['issue']=(first_fault,faults[first_fault])
+ return corrected,basis 
+
+
 def _fetch_us_yahoo(ticker,start_date='2003-01-01'):
- start_ts=int(pd.Timestamp(start_date).timestamp());end_ts=int((datetime.now()+timedelta(days=30)).timestamp());url=f'https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?period1={start_ts}&period2={end_ts}&interval=1d&includeAdjustedClose=true';resp=_session.get(url,timeout=30)
+ start_ts=int(pd.Timestamp(start_date).timestamp());end_ts=int((datetime.now()+timedelta(days=30)).timestamp());url=f'https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?period1={start_ts}&period2={end_ts}&interval=1d&includeAdjustedClose=true&events=div%2Csplits%2CcapitalGains';resp=_session.get(url,timeout=30)
  if resp.status_code!=200:raise ValueError(f'Yahoo returned status {resp.status_code}')
  data=resp.json()
  try:
@@ -2000,7 +2295,9 @@ def _fetch_us_yahoo(ticker,start_date='2003-01-01'):
    if pd.isna(market_et):raise DataSchemaError(f'{ticker}: invalid Yahoo regular-market time')
    last_day=daily_dates[-1];close_hour=13 if _is_us_early_close_session(last_day)else 16 
    if market_et.date()==last_day.date()and market_et.hour<close_hour:provisional_day=last_day.strftime('%Y-%m-%d')
+  cash_events=result.get('events',{});adj_close,cash_audit=_guard_us_etf_cash(ticker,daily_dates,quote,adj_close,cash_events,provisional_day);issue=cash_audit.get('issue')
   for i,ts in enumerate(timestamps):
+   if issue is not None and daily_dates[i]>=issue[0]:break 
    dt=pd.Timestamp.fromtimestamp(ts,tz='UTC').strftime('%Y-%m-%d');c=quote['close'][i];o=quote['open'][i]if 'open'in quote else None 
    if pd.isna(c)or pd.isna(o)or pd.isna(adj_close[i])or dt==provisional_day:
     partial_raw[dt]={field:value for field,value in(('open',o),('close',c))
@@ -2014,14 +2311,16 @@ def _fetch_us_yahoo(ticker,start_date='2003-01-01'):
     adj_o=None 
     if o is not None and c!=0:adj_o=o*(ac/c)
     row={'date':dt,'close':ac}
+    if cash_audit:row.update(_cash_raw_open=o,_cash_raw_close=c)
     if ticker=='VGIT':volumes=quote.get('volume');row['volume']=_vgit_volume_value(volumes[i])if isinstance(volumes,(list,tuple,np.ndarray))and len(volumes)==len(timestamps)else np.nan 
     if adj_o is not None:
      row['open']=adj_o 
      if ticker=='EMXC':row['raw_open']=o 
     rows.append(row)
-  df=pd.DataFrame(rows);df['date']=pd.to_datetime(df['date']);df=df.set_index('date').sort_index()
+  df=pd.DataFrame(rows)if rows else pd.DataFrame(columns=['date','open','close'],dtype=float);df['date']=pd.to_datetime(df['date']);df=df.set_index('date').sort_index()
   if partial_raw:df.attrs['yahoo_partial_raw']=partial_raw 
   if provisional_day is not None:df['is_live_bar']=df.index==pd.Timestamp(provisional_day);df.attrs['yahoo_provisional_market_time']=market_et.isoformat()
+  if cash_audit:df.attrs['us_cash_audit']=cash_audit;df.attrs['us_cash_events']=cash_events;df.attrs['us_cash_provisional_day']=provisional_day 
   if verified_repair:df.attrs['verified_ca_repair']=verified_repair 
   first_trade=(result.get('meta')or{}).get('firstTradeDate')
   if first_trade is not None:
@@ -2043,9 +2342,9 @@ def _fetch_us_stooq(ticker,start_date='2003-01-01'):
  if 'open'in df.columns:cols.append('open')
  return df[cols].dropna(subset=['close']).set_index('date').sort_index()
 
-def _fetch_us_nasdaq_history(ticker,start_date,end_date):
+def _fetch_us_nasdaq_history(ticker,start_date,end_date,*,require_identity=False):
  start=pd.Timestamp(start_date).normalize();end=pd.Timestamp(end_date).normalize();url=f'https://api.nasdaq.com/api/quote/{ticker}/historical';resp=_session.get(url,params={'assetclass':'etf','fromdate':start.strftime('%Y-%m-%d'),'todate':end.strftime('%Y-%m-%d'),'limit':5000},headers={'Accept':'application/json, text/plain, */*','Referer':f'https://www.nasdaq.com/market-activity/etf/{ticker.lower()}/historical'},timeout=30);resp.raise_for_status();payload=resp.json()
- if ticker=='VGIT'and(payload.get('data')or{}).get('symbol')!=ticker:raise DataSchemaError('VGIT Nasdaq symbol identity missing or mismatch')
+ if(ticker=='VGIT'or require_identity)and(payload.get('data')or{}).get('symbol')!=ticker:raise DataSchemaError(f'{ticker} Nasdaq symbol identity missing or mismatch')
  rows=((payload.get('data')or{}).get('tradesTable')or{}).get('rows')or[]
  if not rows:raise ValueError(f'Nasdaq returned no historical rows for {ticker}')
  frame=pd.DataFrame(rows)
@@ -2057,6 +2356,35 @@ def _fetch_us_nasdaq_history(ticker,start_date,end_date):
  if ticker=='VGIT':frame['volume']=frame['volume'].map(_vgit_volume_value)if 'volume'in frame else np.nan;columns.append('volume')
  return frame[columns].set_index('date').sort_index()
 
+_US_CASH_RAW_COLUMNS={'open':'_cash_raw_open','close':'_cash_raw_close'}
+
+
+def _apply_us_cash_result(frame,adjusted,audit):
+ if not audit:return frame 
+ current=frame['close'];corrected=pd.Series(adjusted,index=frame.index,dtype=float);frame['open']=frame['open']*(corrected/current);frame['close']=corrected 
+ if audit.get('issue'):frame=frame.loc[frame.index<audit['issue'][0]].copy()
+ frame.attrs['us_cash_audit']=audit;return frame 
+
+
+def _recheck_us_cash_rows(ticker,frame,added_dates,*,ordinary_moves=()):
+ added_dates=pd.DatetimeIndex(added_dates);added_dates=added_dates[added_dates>=_US_CASH_GUARD_START]
+ if not len(added_dates)or ticker not in US_ALL_TICKERS or ticker=='BTC-USD':return frame 
+ original=frame.attrs.get('us_cash_audit',{})
+ if original.get('issue')and original['issue'][0]<=added_dates[0]:return frame.loc[frame.index<original['issue'][0]].copy()
+ raw_columns=list(_US_CASH_RAW_COLUMNS.values())
+ if not set(raw_columns).issubset(frame.columns):issue=(added_dates[0],'备用行情缺少原始价格基准')
+ else:
+  raw={key:frame[column].tolist()for key,column in _US_CASH_RAW_COLUMNS.items()};invalid_rows=~np.isfinite(frame[raw_columns].to_numpy(dtype=float)).all(axis=1);invalid_dates=added_dates.intersection(frame.index[invalid_rows])
+  if not len(invalid_dates):
+   adjusted,audit=_guard_us_etf_cash(
+   ticker,frame.index,raw,frame['close'].tolist(),frame.attrs.get('us_cash_events',{}),
+   frame.attrs.get('us_cash_provisional_day'),ordinary_moves=ordinary_moves);audit['repairs']=original.get('repairs',[])+audit.get('repairs',[]);prior_issue=original.get('issue')
+   if prior_issue and('issue'not in audit or prior_issue[0]<audit['issue'][0]):audit['issue']=prior_issue 
+   return _apply_us_cash_result(frame,adjusted,audit)
+  issue=(invalid_dates[0],'备用行情缺少原始价格基准')
+ frame=frame.loc[frame.index<issue[0]].copy();frame.attrs['us_cash_audit']={**original,'issue':issue};return frame 
+
+
 def _merge_same_ticker_gap_prices(primary,fallback,missing_dates,ticker):
  """Fill adjusted OHLC using a verified factor for each individual session.
 
@@ -2067,7 +2395,9 @@ def _merge_same_ticker_gap_prices(primary,fallback,missing_dates,ticker):
  for label,frame in(('Yahoo',merged),('Nasdaq',fallback)):
   if not isinstance(frame.index,pd.DatetimeIndex)or frame.index.hasnans or frame.index.has_duplicates or(frame.index.tz is not None)or(not frame.index.equals(frame.index.normalize())):raise DataSchemaError(f'{ticker} {label} gap repair requires unique daily dates')
   if not{'open','close'}.issubset(frame.columns):raise DataSchemaError(f'{ticker} {label} gap repair requires open/close')
- missing=pd.DatetimeIndex(missing_dates).normalize().unique().sort_values();common=merged.index.intersection(fallback.index);primary_close=pd.to_numeric(merged.get('close'),errors='coerce').reindex(common);fallback_close=pd.to_numeric(fallback.get('close'),errors='coerce').reindex(common);valid_overlap=np.isfinite(primary_close)&np.isfinite(fallback_close)&(primary_close>0.0)&(fallback_close>0.0);ratios=(primary_close[valid_overlap]/fallback_close[valid_overlap]).astype(float);candidate_dates=missing.intersection(fallback.index)
+ missing=pd.DatetimeIndex(missing_dates).normalize().unique().sort_values();common=merged.index.intersection(fallback.index);primary_close=pd.to_numeric(merged.get('close'),errors='coerce').reindex(common);fallback_close=pd.to_numeric(fallback.get('close'),errors='coerce').reindex(common);valid_overlap=np.isfinite(primary_close)&np.isfinite(fallback_close)&(primary_close>0.0)&(fallback_close>0.0);ratios=(primary_close[valid_overlap]/fallback_close[valid_overlap]).astype(float);raw_close_column=_US_CASH_RAW_COLUMNS['close'];has_raw=set(_US_CASH_RAW_COLUMNS.values()).issubset(merged.columns)
+ if has_raw:yahoo_raw=pd.to_numeric(merged[raw_close_column],errors='coerce').reindex(common);raw_overlap=np.isfinite(yahoo_raw)&(yahoo_raw>0)&np.isfinite(fallback_close)&(fallback_close>0);share_ratios=yahoo_raw[raw_overlap]/fallback_close[raw_overlap]
+ candidate_dates=missing.intersection(fallback.index)
  if len(candidate_dates)==0:return(merged,0)
  merged=merged.reindex(merged.index.union(candidate_dates)).sort_index();evidence=list(primary.attrs.get('nasdaq_gap_repair_evidence',[]))
 
@@ -2088,11 +2418,34 @@ def _merge_same_ticker_gap_prices(primary,fallback,missing_dates,ticker):
      else:record['reason']='adjacent_adjustment_factors_disagree'
     else:record['reason']='no_verified_immediate_session_factor_pair'
   if not np.isfinite(scale)or scale<=0:record['status']='unresolved';evidence.append(record);continue 
-  record['factor']=scale 
+  record['factor']=scale;share_scale=np.nan;guarded=date>=_US_CASH_GUARD_START and ticker in US_ALL_TICKERS and ticker!='BTC-USD'
+  if guarded:
+   audit=primary.attrs.get('us_cash_audit',{});splits=audit.get('verified_splits',{});share_scale=_cash_share_scale(splits,date);observed_raw={field:positive_value(primary,date,col)for field,col in _US_CASH_RAW_COLUMNS.items()};paired_fields=[field for field,value in observed_raw.items()if np.isfinite(value)]
+   if paired_fields:
+    corroborated=all(np.isclose(observed_raw[field],positive_value(fallback,date,field)*share_scale,
+    rtol=0,atol=.00501*share_scale)for field in paired_fields)
+   else:
+    nearby=_expected_ticker_ohlc_index(ticker,date-pd.Timedelta(days=14),date+pd.Timedelta(days=14));left,right=nearby[nearby<date],nearby[nearby>date];corroborated=len(left)and len(right)and all(
+    np.isclose(positive_value(primary,day,raw_close_column),
+    positive_value(fallback,day,'close')*_cash_share_scale(splits,day),
+    rtol=0,atol=.00501*_cash_share_scale(splits,day))for day in(left[-1],right[0]))
+   if not has_raw or not corroborated:record.update(status='unresolved',reason='unverified_nasdaq_raw_ohlc_or_share_basis');evidence.append(record);continue 
+  elif has_raw:
+   if date in share_ratios.index:share_scale=float(share_ratios.loc[date])
+   else:
+    yahoo_open=positive_value(primary,date,_US_CASH_RAW_COLUMNS['open']);exchange_open=positive_value(fallback,date,'open')
+    if np.isfinite(yahoo_open)and np.isfinite(exchange_open):share_scale=yahoo_open/exchange_open 
+    else:
+     nearby=_expected_ticker_ohlc_index(ticker,date-pd.Timedelta(days=14),date+pd.Timedelta(days=14));left,right=nearby[nearby<date],nearby[nearby>date]
+     if len(left)and len(right)and left[-1]in share_ratios.index and right[0]in share_ratios.index:
+      anchors=share_ratios.loc[[left[-1],right[0]]].to_numpy(dtype=float)
+      if np.isclose(*anchors,rtol=1e-5,atol=0):share_scale=float(anchors[0])
   for column in('open','close'):
    fallback_value=positive_value(fallback,date,column)
    if not np.isfinite(fallback_value):continue 
-   if not np.isfinite(positive_value(merged,date,column)):merged.at[date,column]=fallback_value*scale;record['filled_columns'].append(column);record[column]={'raw':fallback_value,'adjusted':fallback_value*scale}
+   if not np.isfinite(positive_value(merged,date,column)):
+    merged.at[date,column]=fallback_value*scale;record['filled_columns'].append(column);record[column]={'raw':fallback_value,'adjusted':fallback_value*scale}
+    if has_raw and np.isfinite(share_scale)and share_scale>0:merged.at[date,_US_CASH_RAW_COLUMNS[column]]=fallback_value*share_scale 
   if ticker=='VGIT'and date in _valid_us_ohlc_index(merged.loc[[date]]):
    original=_vgit_volume_value(merged.at[date,'volume'])if 'volume'in merged else np.nan;backup=_vgit_volume_value(fallback.at[date,'volume'])if 'volume'in fallback else np.nan 
    if np.isfinite(original)and np.isfinite(backup)and(original>0)!=(backup>0):merged.at[date,'volume']=np.nan;record['volume_status']='conflicting_native_liquidity'
@@ -2106,7 +2459,9 @@ def _repair_us_yahoo_internal_gaps_with_nasdaq(ticker,frame):
  expected=_expected_ticker_ohlc_index(ticker,valid[0],valid[-1]);missing=expected.difference(valid)
  if len(missing)==0:return(frame,0,0)
  if ticker=='BTC-USD':return(frame,0,len(missing))
- fallback=_fetch_us_nasdaq_history(ticker,missing.min()-pd.Timedelta(days=14),missing.max()+pd.Timedelta(days=14));repaired,repaired_count=_merge_same_ticker_gap_prices(frame,fallback,missing,ticker);remaining=expected.difference(_valid_us_ohlc_index(repaired));return(repaired,repaired_count,len(remaining))
+ fallback=_fetch_us_nasdaq_history(
+ ticker,missing.min()-pd.Timedelta(days=14),missing.max()+pd.Timedelta(days=14),
+ **({'require_identity':True}if(missing>=_US_CASH_GUARD_START).any()else{}));repaired,_=_merge_same_ticker_gap_prices(frame,fallback,missing,ticker);added=missing.intersection(_valid_us_ohlc_index(repaired));repaired=_recheck_us_cash_rows(ticker,repaired,added);valid_repaired=_valid_us_ohlc_index(repaired);remaining=expected.difference(valid_repaired);return(repaired,len(added.intersection(valid_repaired)),len(remaining))
 _US_VERIFIED_HISTORY_STARTS={'AVDV':'2019-09-26','AVUV':'2019-09-26','BIL':'2007-05-30','BTC-USD':'2014-09-17','DBC':'2006-02-06','DBMF':'2019-05-08','EEM':'2003-04-14','EFA':'2003-01-02','EMXC':'2017-07-26','GLD':'2004-11-18','GLDM':'2018-06-26','IBIT':'2024-01-11','KMLM':'2020-12-02','PDBC':'2014-11-07','QQQ':'2003-01-02','QQQM':'2020-10-13','SPY':'2003-01-02','TLT':'2003-01-02','UUP':'2007-03-01','VEA':'2007-07-26','VGIT':'2009-11-23','VTI':'2003-01-02'}
 
 def fetch_yahoo(ticker,start_date='2003-01-01'):
@@ -2193,7 +2548,9 @@ def _retry_incomplete_us_price_history(us_raw,us_sources,tickers,*,reference_tic
  for ticker in dict.fromkeys(tickers or()):
   if ticker not in us_raw:continue 
   if str((us_sources or{}).get(ticker,''))!='Yahoo':continue 
-  best=us_raw[ticker];best_valid=_valid_us_ohlc_index(best)
+  best=us_raw[ticker]
+  if best.attrs.get('us_cash_audit',{}).get('issue'):continue 
+  best_valid=_valid_us_ohlc_index(best)
   if len(best_valid)==0:continue 
   expected=_expected_ticker_ohlc_index(ticker,best.index[0],best.index[-1]);best_missing=expected.difference(best_valid)
   if len(best_missing)==0:continue 
@@ -2207,17 +2564,23 @@ def _retry_incomplete_us_price_history(us_raw,us_sources,tickers,*,reference_tic
    except _DATA_FETCH_ERRORS:continue 
    except(KeyError,TypeError,IndexError):continue 
    if retry is None or not str(source).startswith('Yahoo'):continue 
+   retry_audit=retry.attrs.get('us_cash_audit',{});retry_issue=retry_audit.get('issue')
+   if retry_issue:fault_day=retry_issue[0];best=best.loc[best.index<fault_day].copy();retry=retry.loc[retry.index<fault_day].copy();best.attrs['us_cash_audit']={**best.attrs.get('us_cash_audit',{}),'issue':retry_issue};best_valid=_valid_us_ohlc_index(best)
    retry_valid=_valid_us_ohlc_index(retry)
-   if len(best_valid.difference(retry_valid))==0:merged=retry.combine_first(best).sort_index()
+   if len(best_valid.difference(retry_valid))==0 and not retry_issue:merged=retry.combine_first(best).sort_index();merged.attrs.update(retry.attrs)
    else:
     overlap=best_valid.intersection(retry_valid)
-    if len(overlap)==0:continue 
+    if len(overlap)==0:
+     if retry_issue:break 
+     continue 
     old_prices=best.loc[overlap,['open','close']].apply(pd.to_numeric,errors='coerce');retry_prices=retry.loc[overlap,['open','close']].apply(pd.to_numeric,errors='coerce')
     if not np.allclose(old_prices.to_numpy(),retry_prices.to_numpy(),rtol=1e-08,atol=1e-10):
      if msg is not None:msg.write(f'  ⚠️ {ticker}: Yahoo局部重试与已有OHLC复权尺度不一致，拒绝混接\n')
+     if retry_issue:break 
      continue 
-    merged=best.combine_first(retry).sort_index()
-   merged_valid=_valid_us_ohlc_index(merged);merged_missing=expected.difference(merged_valid)
+    merged=best.combine_first(retry).sort_index();merged.attrs.update(best.attrs)
+   merged_valid=_valid_us_ohlc_index(merged);new_sessions=merged_valid.difference(best_valid);merged=_recheck_us_cash_rows(ticker,merged,new_sessions);merged_valid=_valid_us_ohlc_index(merged);merged_missing=expected.difference(merged_valid)
+   if merged.attrs.get('us_cash_audit',{}).get('issue'):best=merged;best_missing=merged_missing;break 
    if len(merged_missing)<len(best_missing):best=merged;best_valid=merged_valid;best_missing=merged_missing 
    if len(best_missing)==0:break 
   us_raw[ticker]=best 
@@ -2232,19 +2595,23 @@ def _v80_us_required_history():
 
 def _v80_us_confirmed_prefix(raw,sources,required,tickers,msg):
  """Keep a contiguous, verified prefix across every dependency, before any forward fill.""";status={'status':'current','required':required,'asof':required,'reason':'',
- 'repaired':(),'tail_evidence':{},'intraday_snapshot':False};confirmed={};repaired=[];faults={};cutoff=required 
+ 'repaired':(),'tail_evidence':{},'intraday_snapshot':False};confirmed={};repaired=[];faults={};cash_repairs=[];independent_unavailable=[];cutoff=required 
  for ticker in tickers:
   frame=raw.get(ticker)
   if frame is None or frame.empty or 'Stooq'in str(sources.get(ticker,'')):faults[ticker]='缺少可核验的复权历史';cutoff=None;continue 
   index=frame.index 
   if(not isinstance(index,pd.DatetimeIndex)or index.tz is not None or index.hasnans 
   or index.has_duplicates or not index.is_monotonic_increasing or not index.equals(index.normalize())):faults[ticker]='日线日期无效';cutoff=None;continue 
-  frame=frame.loc[:required]
+  cash_audit=frame.attrs.get('us_cash_audit',{});cash_repairs.extend((ticker,item)for item in cash_audit.get('repairs',())
+  if pd.Timestamp(item['date'])<=required)
+  if cash_audit.get('nasdaq_status')=='unavailable':independent_unavailable.append(ticker)
+  cash_issue=cash_audit.get('issue');blocked_cash=cash_issue is not None and cash_issue[0]<=required;frame=frame.loc[:required]
+  if blocked_cash:fault_day,reason=cash_issue;faults[ticker]=f'{fault_day:%Y-%m-%d} {reason}';frame=frame.loc[frame.index<fault_day]
   if 'is_live_bar'in frame:frame=frame.loc[~frame['is_live_bar'].eq(True)]
 
   end=min(required,_ibit_first_trading_session())if ticker==US_ROT_BTC_TICKER else required;start=_us_history_expected_start(ticker,'2003-01-01',frame);expected=_expected_ticker_ohlc_index(ticker,start,end);valid=_valid_us_ohlc_index(frame);missing=expected.difference(valid);extra=frame.loc[:end].index.difference(_expected_ticker_ohlc_index(ticker,min(start,index[0]),end))
   if len(extra)or(ticker=='IBIT'and index[0]<_ibit_first_trading_session())or(ticker=='VGIT'and index[0]<pd.Timestamp('2009-11-23')):faults[ticker]='存在非交易日或上市前行情';cutoff=None;continue 
-  if(ticker!=US_ROT_BTC_TICKER and len(missing)and len(valid)
+  if(not blocked_cash and ticker!=US_ROT_BTC_TICKER and len(missing)and len(valid)
   and missing[0]>valid[-1]and str(sources.get(ticker,'')).startswith('Yahoo')):
    try:frame=_repair_us_verified_tiingo_tail(ticker,frame,required)
    except _DATA_FETCH_ERRORS as exc:
@@ -2257,7 +2624,11 @@ def _v80_us_confirmed_prefix(raw,sources,required,tickers,msg):
    if not len(prior)or ticker==US_ROT_BTC_TICKER:cutoff=None 
    elif cutoff is not None:cutoff=min(cutoff,prior[-1])
  if cutoff is not None and any(not len(_valid_us_ohlc_index(frame.loc[:cutoff]))for frame in confirmed.values()):cutoff=None 
- status.update(repaired=tuple(repaired),asof=cutoff)
+ status.update(repaired=tuple(repaired),asof=cutoff,
+ cash_repairs=[{'ticker':ticker,**item}for ticker,item in cash_repairs],
+ cash_reference_unavailable=independent_unavailable)
+ for ticker,item in cash_repairs:msg.write(f"  {ticker} {item['date']} 已按 Nasdaq 现金分配 ${item['cash']:.5f} 补复权\n")
+ if independent_unavailable:msg.write('  美股独立分红记录暂不可用，继续核验复权因子及异常跳变：'+'、'.join(independent_unavailable)+'\n')
  if faults:
   status.update(status='unavailable'if cutoff is None else 'historical',
   reason='；'.join(f'{ticker} {reason}'for ticker,reason in faults.items()))
@@ -2275,7 +2646,11 @@ def _v80_us_live_panel(confirmed,raw,tickers,live_day,status,msg):
  """All-or-nothing intraday inputs. A partial snapshot cannot replace confirmed rows.""";candidate={};incomplete={};faults={};day_key=pd.Timestamp(live_day).strftime('%Y-%m-%d')
  if not _is_us_market_session(live_day):status.update(status='partial_intraday',intraday_snapshot=False,reason='目标日期不是美股交易日');return confirmed 
  for ticker,history in confirmed.items():
-  source=raw[ticker];today=source.loc[source.index==live_day]
+  source=raw[ticker];cash_issue=source.attrs.get('us_cash_audit',{}).get('issue')
+  if cash_issue and cash_issue[0]<=live_day:
+   status.update(status='partial_intraday',intraday_snapshot=False,
+   reason=f'{ticker} {cash_issue[0]:%Y-%m-%d} {cash_issue[1]}');return confirmed 
+  today=source.loc[source.index==live_day]
   if len(today)==1 and live_day in _valid_us_ohlc_index(today):candidate[ticker]=pd.concat([history,today.assign(is_live_bar=True)]);candidate[ticker].attrs.update(history.attrs)
   else:candidate[ticker]=history;incomplete[ticker]=today 
  if incomplete:
@@ -2295,6 +2670,17 @@ def _v80_us_live_panel(confirmed,raw,tickers,live_day,status,msg):
      if pd.notna(adjusted):factors.append(_verified_tail_number(adjusted)/observed)
     elif pd.notna(supplement):prices[field]=_verified_tail_number(supplement)
    if len(prices)!=2:raise ValueError('缺少同一交易日的完整开收盘')
+   audit=source.attrs.get('us_cash_audit')
+   if audit:
+    history=confirmed[ticker];previous=history.index[-1];previous_raw=audit.get('raw_close_tail',{}).get(previous)
+    if previous_raw is None:raise ValueError('盘中补价缺少上一确认日原始收盘')
+    if _us_cash_price_jump(previous_raw,prices['open'],prices['close']):raise ValueError('盘中补价出现无法核实的价格跳变')
+    if not factors:
+     sessions=_expected_ticker_ohlc_index(ticker,previous,live_day)
+     if(len(sessions)!=2 or live_day in audit.get('action_days',())
+     or audit.get('nasdaq_status')not in('available','no_listed_events')):raise ValueError('盘中补价缺少同日或可延续的复权基准')
+     factors.append(_verified_tail_number(history.at[previous,'close'])/previous_raw)
+   elif live_day>=_US_CASH_GUARD_START and ticker in US_ALL_TICKERS and ticker!='BTC-USD'and not factors:raise ValueError('盘中补价缺少分红核验与同日复权基准')
    if factors and not np.allclose(factors,factors[0],rtol=1e-5,atol=0):raise ValueError('同日调整系数不一致')
   except(ValueError,TypeError,OverflowError)as exc:faults[ticker]=str(exc);candidate[ticker]=confirmed[ticker];continue 
   factor=factors[0]if factors else 1.0;history=confirmed[ticker];row=pd.DataFrame([{**{field:price*factor for field,price in prices.items()},'is_live_bar':True}],
@@ -2570,7 +2956,12 @@ def _repair_us_verified_tiingo_tail(ticker,frame,expected_date):
    if np.isfinite(original)and(original>0)!=(backup>0):raise DataSchemaError('VGIT Yahoo/verified backup volume status conflict')
    if not np.isfinite(original):repaired.at[day,'volume']=backup 
  if ticker=='EMXC'and 'raw_open'in frame:repaired.loc[dates[3:],'raw_open']=[float(row['open'])for row in tiingo[3:]]
- repaired.attrs.update(frame.attrs);repaired.attrs['tiingo_tail_evidence']={
+ repaired.attrs.update(frame.attrs)
+ if frame.attrs.get('us_cash_audit'):
+  for field,column in _US_CASH_RAW_COLUMNS.items():repaired.loc[dates[3:],column]=[float(row[field])for row in tiingo[3:]]
+  repaired=_recheck_us_cash_rows(ticker,repaired,dates[3:],ordinary_moves=dates[3:])
+  if repaired.attrs.get('us_cash_audit',{}).get('issue'):raise DataSchemaError(f'{ticker} 备用复权行情存在未解决的公司行动')
+ repaired.attrs['tiingo_tail_evidence']={
  'ticker':ticker,'overlap':[day.date().isoformat()for day in dates[:3]],'filled_fields':fields,
  'partial_conflicts':conflicts,
  'adjusted_source':'Tiingo','raw_corroboration':'Nasdaq','rtol':1e-5,
