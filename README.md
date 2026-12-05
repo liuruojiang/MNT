@@ -14,9 +14,25 @@ DBMF distribution follow-up: [independent adjudication and isolated V1.6 / V8.0 
 
 This workspace contains the A-share / US momentum combo strategy family, including the unified V8.0 `mnt_bot` production query path.
 
-## Current Stage
+## V8.1 三策略组合
 
-V8.0 is the current Poe-ready production bot. It shares the synchronized A,
+V8.1 的初始资金按 **A 20%、B 40%、C 40%** 分配。B7.8 与 B7.9 各占 B 的一半初始资金，两套账户分别执行、扣费并累积收益。PV 组合沿用期初分配、随后按各账户净值自然漂移的计算方式。
+
+[独立 V8.1 脚本](mnt_bot%20V%208.1%20plus.py) 提供信号、实时信号、参数、实时参数、历史信号、表现和净值曲线。ADK 已退出 V8.1 的取数、计算、信号和报表。绩效、净值图和 Excel 展示 A、B、C 及 PV，B 的调仓记录仍标明实际执行的 B7.8 或 B7.9。同源行情至 2026-12-04 收盘已通过本地复算和七个查询入口的回放。Poe 尚未部署。
+
+### V8.1 本地验收
+
+在项目根目录运行以下命令，验证待用的原始单文件。可用 `--sha256 <文件摘要>` 显式指定待验候选。回执记录候选、测试和夹具的摘要，以及实际通过的用例。
+
+```powershell
+python -B tools/v81_release_gate.py
+```
+
+信号、实时信号和参数页显示各策略的初始资金比例。历史与 Excel 使用同一份已确认调仓记录，涵盖 A 的杠杆调整及 B 两个账户的实际交易变化。独立区间从区间起点建仓。标准窗口沿用全历史账户的自然漂移，缺失必需交易日会给出相应账户的数据缺口。Poe 上传使用通过本地验收的 V8.1 原始脚本，托管端需单独验证。
+
+## V8.0 Reference
+
+V8.0 is the prior Poe production line and rollback reference. It shares the synchronized A,
 ADK, and C implementations, while running the V7.8 and V7.9 B strategies
 independently. Portfolio/PV weights are Sub-A 15%, Sub-A-DK 15%, B7.8 20%,
 B7.9 20%, and Sub-C 30%. V7.8 and V7.9 remain the source baselines used to
@@ -66,7 +82,8 @@ part of the current production paths.
 
 ## Main Files
 
-- `mnt_bot V 8.0 plus.py`: current self-contained Poe production bot; upload this file.
+- `mnt_bot V 8.1 plus.py`: self-contained V8.1 A/B/C candidate.
+- `mnt_bot V 8.0 plus.py`: self-contained V8.0 rollback reference.
 - `tools/compact_v80_poe_semantic.py`: rebuilds the compact upload file from the release's pinned readable source and verifies Python 3.11 AST identity.
 - `tools/prune_v80_poe.py`: idempotent production pruner; removes retired money/position-management queries and unreachable verbose query paths, then verifies Python 3.11 syntax.
 - `tools/build_v80_unified.py`: legacy V7.9-to-V8 bootstrap generator. It predates later direct V8 production changes and must not overwrite the current authority without first synchronizing its transforms.
