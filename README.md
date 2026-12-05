@@ -1,5 +1,7 @@
 # A-Share / US Momentum Combo Strategy
 
+V8.0 自 2026-12-03 起检查美股 ETF 分红、复权因子和异常跳变。PDBC 漏复权补正与回归门禁见 [美股 ETF 分红复权核验](research/data_quality/20261205_v80_us_cash_guard/README.md)。
+
 Latest query repair: [2026-10-26 performance amount cutoff and Poe bootstrap compatibility](docs/v80_amount_query_fix_20261026.md), with a [portable offline evidence package](research/data_quality/20261026_amount_query/README.md). Strategy parameters unchanged; online Poe acceptance remains pending.
 
 Shared research data service: [Tiingo / Wind storage, incremental validation and project field contracts](docs/data_source_service.md). Reuses completed DBMF/KMLM/Sub-A studies; no production source switch or Poe deployment.

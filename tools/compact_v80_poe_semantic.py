@@ -13,9 +13,11 @@ import token
 import tokenize
 
 ROOT=Path(__file__).resolve().parents[1]
-SOURCE=ROOT/'research/data_quality/20261201_v80_suba_1025_release/readable_source.py'
-OUT=ROOT/'outputs/v80_suba_1025_compact_candidate.py'
-EXPECTED='a37ab08b27d67db3ac1a01e5f3750e94e0f1628b9ade899baaab3af552c8aa68'
+SOURCE=ROOT/'research/data_quality/20261205_v80_us_cash_guard/readable_source.py'
+SUBA_SOURCE=ROOT/'research/data_quality/20261201_v80_suba_1025_release/readable_source.py'
+SUBA_EXPECTED='a37ab08b27d67db3ac1a01e5f3750e94e0f1628b9ade899baaab3af552c8aa68'
+OUT=ROOT/'outputs/v80_us_cash_guard_compact_candidate.py'
+EXPECTED='7d9ed8765513e88ad0c97554a1a46dd9c41c074d9af50e16f0ff143fe3661074'
 VGIT_SOURCE=ROOT/'research/data_quality/20261128_v80_vgit_release/readable_source.py'
 VGIT_EXPECTED='ee980b865c8abf34867f01bbd7592249a0867eec51dc4ab351dbf654db71a8f5'
 HEADER='# poe: name=Strategy-Signal-V80\n# poe: privacy_shield=half\n'
@@ -131,7 +133,7 @@ def compact(text):
 
 
 def main(source=SOURCE, out=OUT, expected_sha256=None):
-    expected = expected_sha256 or (VGIT_EXPECTED if source.resolve() == VGIT_SOURCE else EXPECTED)
+    expected = expected_sha256 or {VGIT_SOURCE: VGIT_EXPECTED, SUBA_SOURCE: SUBA_EXPECTED}.get(source.resolve(), EXPECTED)
     raw = source.read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError(f'Readable source does not match the expected SHA-256: {source}')

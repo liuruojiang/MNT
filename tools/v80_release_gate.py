@@ -18,6 +18,7 @@ GATES = {
         'tests/test_v80_cn_finality_20261118.py',
         'tests/test_v80_suba_warmup_clock_20261120.py',
         'tests/test_v80_zz2000_adversarial_native.py',
+        'tests/test_v80_us_cash_guard_20261205.py',
     ),
     'calculation_execution': (
         'tests/test_v80_doublecheck_data_math_20261007.py::test_r2_ordinary_scale_matches_independent_normalized_correlation',
@@ -35,7 +36,9 @@ SELECTORS = tuple(selector for group in GATES.values() for selector in group)
 FIXED_FILES = (
     'mnt_bot V 8.0 plus.py', 'tools/v80_release_gate.py',
     'tools/compact_v80_poe_semantic.py',
-    'research/data_quality/20261201_v80_suba_1025_release/readable_source.py',
+    'research/data_quality/20261205_v80_us_cash_guard/readable_source.py',
+    'tests/test_v80_us_cash_guard_20261205.py',
+    'tests/fixtures/v80_pdbc_20261203.json',
     'tests/test_v80_reporting_repairs_20261015.py', 'mnt_strategy_data_cn.csv', 'mnt_strategy_data_us.csv',
     'research/data_quality/20261106_bond_intraday_acceptance/a_chain/end/native_prices.csv',
     'research/data_quality/20261106_bond_intraday_acceptance/a_chain/end/native_result.pkl',
