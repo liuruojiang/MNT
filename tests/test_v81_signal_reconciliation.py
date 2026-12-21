@@ -109,3 +109,46 @@ def test_proxy_open_continues_through_splice_close(v81, asset, live, proxy, last
     assert records[0]["买入价格"].startswith(f"{proxy} $100.00")
     assert records[1]["买入"].startswith(live + " ")
     assert records[1]["买入价格"].startswith(f"{live} $52.00")
+
+
+@pytest.mark.parametrize("symbol", ["QQQM", "EMXC", "IBIT", "VGIT", "BIL"])
+@pytest.mark.parametrize("bad", [float("nan"), 0, -1, 1.5])
+def test_b_live_rejects_incomplete_or_nontradable_native_volume(v81, symbol, bad):
+    dates = pd.to_datetime(["2026-12-17", "2026-12-18"])
+    bars = pd.DataFrame({"open": 10., "close": 10., "volume": [2., bad]}, index=dates)
+    confirmed = {symbol: bars.iloc[:1]}
+    status = {}
+    assert v81._v80_us_live_panel(confirmed, {symbol: bars}, [symbol], dates[-1], status, None) is confirmed
+    assert not status["intraday_snapshot"] and symbol in status["reason"]
+    assert status["status"] == "partial_intraday"
+
+
+def test_b_full_inventory_and_partial_price_volume(v81, monkeypatch):
+    dates = pd.to_datetime(["2026-12-17", "2026-12-18"])
+    day = dates[-1]
+    bars = pd.DataFrame({"open": 10., "close": 10., "volume": [2., 5.]}, index=dates)
+    frames = {s: bars.copy() for s in [*v81.SUBB_REQUIRED_LIVE_PRICE_TICKERS, "BIL", "QQQ"]}
+    frames["QQQ"].at[day, "volume"] = 0
+    assert not v81._b_current_volume_faults(frames, day)
+    frames["QQQM"].at[day, "volume"] = 0
+    del frames["BIL"]
+    assert v81._b_current_volume_faults(frames, day) == ["BIL", "QQQM"]
+    partial = bars.copy()
+    partial.at[day, "open"] = float("nan")
+    partial.attrs["yahoo_partial_raw"] = {"2026-12-18": {"close": 10.}}
+    def supplement(panel, tickers):
+        panel["QQQM"] = bars.drop(columns="volume")
+    monkeypatch.setattr(v81, "_supplement_us_today_close", supplement)
+    status = {}
+    panel = v81._v80_us_live_panel({"QQQM": bars.iloc[:1]}, {"QQQM": partial}, ["QQQM"], day, status, None)
+    assert status["intraday_snapshot"] and panel["QQQM"].at[day, "volume"] == 5
+
+
+def test_b_blocked_close_cannot_publish_pending_order(v81):
+    row = dict(subb_execution_blocked=True, subb_model_deferred=True,
+               subb_pending_model_rebalance=True, subb_pending_volreg_transition=True,
+               volreg_ratio=10., volreg_defense=False)
+    frame = pd.DataFrame([row], index=[pd.Timestamp("2026-12-18")])
+    state = v81._v80_subb_execution_state(frame, [{"asset":"QQQ", "delta":.02}], "B7.9", False)
+    assert state["changed"] and not state["actionable"]
+    assert not state["model_action"] and not state["risk_action"]

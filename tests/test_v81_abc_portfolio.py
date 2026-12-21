@@ -147,13 +147,42 @@ def test_b_uses_proxy_on_anchor_then_live_and_checks_unheld_members(v81, monkeyp
     monkeypatch.setattr(v81, "_v80_b78_US_ROT_POOL", ["VGIT"])
     close = pd.DataFrame(1., index=dates, columns=["QQQ", "VGIT", "BIL"])
     inputs = {k: close[k] for k in close}
+    inputs["QQQ"].attrs["subb_open_proxy_through"] = dates[1]
     for k in close:
         inputs[v81._B_VOLUME+k] = pd.Series([1, 1, 1, 1], index=dates)
     inputs[v81._B_VOLUME+"QQQM"] = pd.Series([0, 0, 1], index=dates[1:])
+    inputs[v81._B_VOLUME+"QQQ"].iloc[2:] = np.nan
     inputs[v81._B_VOLUME+"VGIT"].iloc[-1] = 0
     checked = v81._b_execution_inputs(close, inputs)
     assert [v81._b_day_ready(checked, d) for d in dates] == [True, True, False, False]
     assert inputs["QQQ"].notna().all()
+    assert checked["QQQ"].iloc[-1] == 1.
+    inputs[v81._B_VOLUME+"QQQ"].iloc[1] = np.nan
+    with pytest.raises(ValueError, match="QQQ"):
+        v81._b_execution_inputs(close, inputs)
+    inputs[v81._B_VOLUME+"QQQ"].iloc[1] = 1.
     del inputs[v81._B_VOLUME+"VGIT"]
     with pytest.raises(ValueError, match="VGIT"):
         v81._b_execution_inputs(close, inputs)
+
+
+@pytest.mark.parametrize("with_anchor", [True, False])
+def test_b_volume_gap_cannot_delay_the_price_splice(v81, monkeypatch, with_anchor):
+    monkeypatch.setattr(v81, "US_ROT_POOL", ["QQQ"])
+    monkeypatch.setattr(v81, "_v80_b78_US_ROT_POOL", [])
+    dates = pd.date_range("2020-10-12", periods=4)
+    close = pd.DataFrame(1., index=dates, columns=["QQQ", "BIL"])
+    inputs = {k: close[k] for k in close}
+    if with_anchor:
+        inputs["QQQ"].attrs["subb_open_proxy_through"] = dates[1]
+    for k in close:
+        inputs[v81._B_VOLUME + k] = pd.Series(1., index=dates)
+    inputs[v81._B_VOLUME + "QQQM"] = pd.Series([0., 1.], index=dates[2:])
+    with pytest.raises(ValueError, match="QQQM.*锚点"):
+        v81._b_execution_inputs(close, inputs)
+    # A slice that starts after the splice must use the live ETF immediately.
+    sliced = {key: series.loc[dates[2]:] for key, series in inputs.items()}
+    checked = v81._b_execution_inputs(close.iloc[2:], sliced)
+    assert not v81._b_day_ready(checked, dates[2])
+    assert pd.isna(checked["QQQ"].loc[dates[2]])
+    assert v81._b_day_ready(checked, dates[3])
