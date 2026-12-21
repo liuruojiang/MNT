@@ -155,3 +155,55 @@ def test_initial_return_needs_the_actual_previous_market_close(v81, archive):
     actual = v81._performance_annualized_pct(a, a, "Sub-A", first_period_start=correct)
     expected = ((1 + a).prod() ** (365.25 / (a.index[-1] - correct).days) - 1) * 100
     assert actual == pytest.approx(expected, abs=1e-10)
+
+@pytest.fixture
+def gap_bars():
+    # Unit masks for availability and zero/positive volume, not market prices.
+    days = pd.date_range("2026-11-16", periods=4)
+    return pd.DataFrame(1., index=days, columns=["open", "close", "volume"])
+
+
+@pytest.mark.parametrize("symbol", ["SPY", None])
+def test_pre_cutover_nasdaq_gap_requires_same_symbol(v81, gap_bars, monkeypatch, symbol):
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"symbol": symbol}}
+
+    gap_bars.loc[gap_bars.index[2], "open"] = np.nan
+    monkeypatch.setattr(v81._session, "get", lambda *a, **k: Response())
+    with pytest.raises(v81.DataSchemaError, match="symbol identity"):
+        v81._repair_us_yahoo_internal_gaps_with_nasdaq("QQQM", gap_bars)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("first, second, accepted", [(0, 1, False), (1, 0, False), (0, 0, True), (1, 2, True)])
+def test_yahoo_gap_retry_respects_native_liquidity(v81, gap_bars, monkeypatch, partial, first, second, accepted):
+    gap = gap_bars.index[2]
+    retry = gap_bars.iloc[int(partial):].copy()
+    gap_bars.loc[gap, ["open", "volume"]] = [np.nan, first]
+    retry.loc[gap, "volume"] = second
+    raw = {"QQQM": gap_bars}
+    monkeypatch.setattr(v81, "fetch_yahoo", lambda *a, **k: (retry, "Yahoo"))
+    v81._retry_incomplete_us_price_history(raw, {"QQQM": "Yahoo"}, ["QQQM"])
+    assert (gap in v81._valid_us_ohlc_index(raw["QQQM"])) == accepted
+    assert (raw["QQQM"].at[gap, "volume"] > 0) == (first > 0)
+
+
+@pytest.mark.parametrize("first, second", [(0, 1), (1, 0)])
+def test_nasdaq_conflict_not_erased_by_later_yahoo_retry(v81, gap_bars, monkeypatch, first, second):
+    gap, other = gap_bars.index[1:3]
+    backup = gap_bars.copy()
+    backup.at[gap, "volume"] = second
+    gap_bars.loc[gap, ["open", "volume"]] = [np.nan, first]
+    gap_bars.at[other, "open"] = np.nan
+    partial, count = v81._merge_same_ticker_gap_prices(gap_bars, backup, [gap], "QQQM")
+    assert count == 0 and partial.at[gap, "volume"] == first
+    assert partial.attrs["nasdaq_gap_repair_evidence"][-1]["volume_status"] == "conflicting_native_liquidity"
+    raw = {"QQQM": partial}
+    monkeypatch.setattr(v81, "fetch_yahoo", lambda *a, **k: (backup, "Yahoo"))
+    v81._retry_incomplete_us_price_history(raw, {"QQQM": "Yahoo"}, ["QQQM"])
+    assert gap not in v81._valid_us_ohlc_index(raw["QQQM"])
+    assert raw["QQQM"].at[gap, "volume"] == first

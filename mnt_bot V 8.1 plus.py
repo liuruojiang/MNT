@@ -4062,9 +4062,18 @@ def _fetch_us_yahoo(ticker, start_date='2003-01-01'):
             if pd.isna(c) or pd.isna(o) or pd.isna(adj_close[i]) or dt == provisional_day:
                 partial_raw[dt] = {field: value for field, value in (('open', o), ('close', c))
                                    if value is not None and pd.notna(value)}
+                volumes = quote.get('volume')
+                if isinstance(volumes, (list, tuple, np.ndarray)) and len(volumes) == len(timestamps):
+                    value = _vgit_volume_value(volumes[i])
+                    if np.isfinite(value):
+                        partial_raw[dt]['volume'] = value
             if pd.isna(c) or pd.isna(adj_close[i]):
                 if ticker == 'KMLM' and pd.notna(c) and pd.isna(adj_close[i]):
                     raise DataSchemaError(f'{ticker} Yahoo adjusted close missing at {dt}')
+                if ticker in US_ALL_TICKERS and 'volume' in partial_raw[dt]:
+                    # Retain liquidity even if the price needs a retry or a verified backup.
+                    rows.append({'date': dt, 'open': np.nan, 'close': np.nan,
+                                 'volume': partial_raw[dt]['volume']})
                 continue
             ac = adj_close[i]
             if ac is None:
@@ -4243,6 +4252,14 @@ def _merge_same_ticker_gap_prices(primary, fallback, missing_dates, ticker):
         return float(value) if np.isfinite(value) and value > 0 else np.nan
     for date in candidate_dates:
         record = {'ticker': ticker, 'date': date.date().isoformat(), 'source': 'Nasdaq', 'basis': 'Yahoo adjusted OHLC', 'filled_columns': []}
+        if ticker in US_ALL_TICKERS and 'volume' in merged and 'volume' in fallback:
+            observed = _vgit_volume_value(merged.at[date, 'volume']) if date in merged.index else np.nan
+            backup = _vgit_volume_value(fallback.at[date, 'volume'])
+            if np.isfinite(observed) and np.isfinite(backup) and (observed > 0) != (backup > 0):
+                # Never turn a contradiction into a missing value a later retry can fill.
+                record.update(status='unresolved', volume_status='conflicting_native_liquidity')
+                evidence.append(record)
+                continue
         scale = np.nan
         if date in ratios.index:
             scale = float(ratios.loc[date])
@@ -4321,10 +4338,7 @@ def _merge_same_ticker_gap_prices(primary, fallback, missing_dates, ticker):
         if ticker in US_ALL_TICKERS and date in _valid_us_ohlc_index(merged.loc[[date]]):
             original = _vgit_volume_value(merged.at[date, 'volume']) if 'volume' in merged else np.nan
             backup = _vgit_volume_value(fallback.at[date, 'volume']) if 'volume' in fallback else np.nan
-            if np.isfinite(original) and np.isfinite(backup) and (original > 0) != (backup > 0):
-                merged.at[date, 'volume'] = np.nan
-                record['volume_status'] = 'conflicting_native_liquidity'
-            elif not np.isfinite(original):
+            if not np.isfinite(original):
                 merged.at[date, 'volume'] = backup
                 record['volume_status'] = 'nasdaq_same_ticker' if np.isfinite(backup) else 'unverified'
         record['status'] = 'repaired' if date in _valid_us_ohlc_index(merged.loc[[date]]) else 'unresolved'
@@ -4346,7 +4360,7 @@ def _repair_us_yahoo_internal_gaps_with_nasdaq(ticker, frame):
         return (frame, 0, len(missing))
     fallback = _fetch_us_nasdaq_history(
         ticker, missing.min() - pd.Timedelta(days=14), missing.max() + pd.Timedelta(days=14),
-        **({'require_identity': True} if (missing >= _US_CASH_GUARD_START).any() else {}))
+        require_identity=True)
     repaired, _ = _merge_same_ticker_gap_prices(frame, fallback, missing, ticker)
     added = missing.intersection(_valid_us_ohlc_index(repaired))
     repaired = _recheck_us_cash_rows(ticker, repaired, added)
@@ -4498,6 +4512,9 @@ def _retry_incomplete_us_price_history(us_raw, us_sources, tickers, *, reference
         if str((us_sources or {}).get(ticker, '')) != 'Yahoo':
             continue
         best = us_raw[ticker]
+        if any(item.get('volume_status') == 'conflicting_native_liquidity'
+               for item in best.attrs.get('nasdaq_gap_repair_evidence', ())):
+            continue
         if best.attrs.get('us_cash_audit', {}).get('issue'):
             continue
         best_valid = _valid_us_ohlc_index(best)
@@ -4532,6 +4549,20 @@ def _retry_incomplete_us_price_history(us_raw, us_sources, tickers, *, reference
                 retry = retry.loc[retry.index < fault_day].copy()
                 best.attrs['us_cash_audit'] = {**best.attrs.get('us_cash_audit', {}), 'issue': retry_issue}
                 best_valid = _valid_us_ohlc_index(best)
+            if any(item.get('volume_status') == 'conflicting_native_liquidity'
+                   for item in retry.attrs.get('nasdaq_gap_repair_evidence', ())):
+                break
+            # A partial OHLC row can still carry valid native liquidity evidence.
+            # A wider Yahoo window must not silently reverse a zero-volume day.
+            if 'volume' in best and 'volume' in retry:
+                common = best.index.intersection(retry.index)
+                first = best.loc[common, 'volume'].map(_vgit_volume_value)
+                second = retry.loc[common, 'volume'].map(_vgit_volume_value)
+                conflict = first.notna() & second.notna() & (first.gt(0) != second.gt(0))
+                if conflict.any():
+                    if msg is not None:
+                        msg.write(f'  ⚠️ {ticker}: Yahoo重试 {common[conflict][0]:%Y-%m-%d} 原生成交量零值状态冲突，保留缺口\n')
+                    break
             retry_valid = _valid_us_ohlc_index(retry)
             if len(best_valid.difference(retry_valid)) == 0 and not retry_issue:
                 merged = retry.combine_first(best).sort_index()
@@ -4674,6 +4705,23 @@ def _v80_us_confirmed_prefix(raw, sources, required, tickers, msg):
     return {t: frame.loc[:cutoff].copy() for t, frame in confirmed.items()}, status
 
 
+def _b_current_volume_faults(frames, day, required=None):
+    # At the current close use the listed ETFs, not their retired proxies.
+    symbols = set(SUBB_REQUIRED_LIVE_PRICE_TICKERS) | {'BIL'}
+    if required is not None:
+        symbols.intersection_update(required)
+    faults = []
+    for symbol in sorted(symbols):
+        bars = frames.get(symbol)
+        if bars is None or 'volume' not in bars or day not in bars.index or not bars.index.is_unique:
+            faults.append(symbol)
+            continue
+        value = _vgit_volume_value(bars.at[day, 'volume'])
+        if not np.isfinite(value) or value <= 0:
+            faults.append(symbol)
+    return faults
+
+
 def _v80_us_live_panel(confirmed, raw, tickers, live_day, status, msg):
     """All-or-nothing intraday inputs. A partial snapshot cannot replace confirmed rows."""
     candidate = {}
@@ -4752,17 +4800,18 @@ def _v80_us_live_panel(confirmed, raw, tickers, live_day, status, msg):
         history = confirmed[ticker]
         row = pd.DataFrame([{**{field: price * factor for field, price in prices.items()}, 'is_live_bar': True}],
                            index=pd.DatetimeIndex([live_day], name=history.index.name))
+        # A price supplement never supplies volume. Preserve the native observation.
+        if 'volume' in today or 'volume' in native:
+            observed = today.iloc[0].get('volume') if len(today) else None
+            row['volume'] = _vgit_volume_value(observed if pd.notna(observed) else native.get('volume'))
         candidate[ticker] = pd.concat([history, row])
         candidate[ticker].attrs.update(history.attrs)
     required = [ticker for ticker in tickers if ticker != US_ROT_BTC_TICKER]
     for ticker in required:
         if live_day not in _valid_us_ohlc_index(candidate.get(ticker)):
             faults.setdefault(ticker, '缺少同一交易日的完整开收盘')
-    if 'VGIT' in required:
-        vgit = candidate.get('VGIT')
-        vol = _vgit_volume_value(vgit.at[live_day, 'volume']) if vgit is not None and 'volume' in vgit and live_day in vgit.index else np.nan
-        if not np.isfinite(vol) or vol <= 0:
-            faults['VGIT'] = '盘中原生成交量不可核验，保留已确认行情'
+    for ticker in _b_current_volume_faults(candidate, live_day, required):
+        faults.setdefault(ticker, '盘中原生成交量为零或不可核验，保留已确认行情')
     missing = [f'{ticker} {faults[ticker]}' for ticker in required if ticker in faults]
     if missing:
         status.update(status='partial_intraday', intraday_snapshot=False, reason='；'.join(missing))
@@ -5023,11 +5072,12 @@ def _b_execution_inputs(close, opens):
                 or x.empty or x.index.has_duplicates or not x.index.is_monotonic_increasing
                 or not pd.api.types.is_numeric_dtype(x) or pd.api.types.is_bool_dtype(x)):
             raise ValueError(f'{symbol} 原生成交量缺失或格式错误')
-        x = x.astype(float)
-        if (not np.isfinite(x).all() or (x < 0).any()
-                or (symbol != US_ROT_BTC_TICKER and not np.equal(x, np.floor(x)).all())):
+        return x.astype(float)
+
+    def check_volume(symbol, values):
+        if (not np.isfinite(values).all() or (values < 0).any()
+                or (symbol != US_ROT_BTC_TICKER and not np.equal(values, np.floor(values)).all())):
             raise ValueError(f'{symbol} 原生成交量无效')
-        return x
 
     for model in sorted(set(US_ROT_POOL) | set(_v80_b78_US_ROT_POOL) | {'BIL'}):
         if model not in opens or model not in close or close[model].first_valid_index() is None:
@@ -5036,18 +5086,26 @@ def _b_execution_inputs(close, opens):
         live = live_by_proxy.get(model, model)
         base = volume(proxy)
         x = base.reindex(sessions).copy()
+        listed = sessions >= close[model].first_valid_index()
+        proxy_days = listed
         if proxy != live:
             target = volume(live)
             overlap = base.index.intersection(target.index)
             if model == 'EMXC':
                 overlap = overlap[overlap >= US_ROT_EMXC_BT_START]
-            if not len(overlap):
-                raise ValueError(f'{model} 无成交量切换锚点')
-            post = sessions > overlap[0]
+            # A missing volume row must never move the price splice. Legacy
+            # snapshots use the same registered anchor as the execution report.
+            registered = US_ROT_EMXC_BT_START if model == 'EMXC' else _US_VERIFIED_HISTORY_STARTS[live]
+            anchor = pd.Timestamp(opens[model].attrs.get('subb_open_proxy_through', registered))
+            if (pd.isna(anchor) or anchor.tz is not None or anchor != anchor.normalize()
+                    or not len(overlap) or overlap[0] < anchor
+                    or (anchor in sessions and overlap[0] != anchor)):
+                raise ValueError(f'{model}/{live} 成交量与开盘切换锚点不符')
+            post = sessions > anchor
             x.loc[post] = target.reindex(sessions[post]).to_numpy()
-        listed = sessions >= close[model].first_valid_index()
-        if x.loc[listed].isna().any():
-            raise ValueError(f'{model} 缺少已上市交易日成交量证据')
+            check_volume(live, x.loc[listed & post])
+            proxy_days = listed & ~post
+        check_volume(proxy, x.loc[proxy_days])
         px = opens[model].reindex(sessions)
         executable = listed & x.gt(0)
         if not np.isfinite(px[executable]).all() or (px[executable] <= 0).any():
@@ -5294,7 +5352,8 @@ def _strategy_open_cache_fingerprint(us_open):
         except Exception:
             last = None
             content_hash = None
-        members.append((str(asset), id(series), len(series), last, content_hash))
+        through = getattr(series, 'attrs', {}).get('subb_open_proxy_through')
+        members.append((str(asset), id(series), len(series), last, content_hash, repr(through)))
     return (id(us_open), tuple(members))
 
 def _cn_signal_days(close_df, start_idx):
@@ -10027,10 +10086,11 @@ def _v80_subb_execution_state(result, rows, label, is_signal_day=None):
     transition = bool(enabled and valid_state and (bool(current_defense) != next_state_fn(bool(current_defense), ratio)))
     risk_changed = any(item['asset'] in scaled_assets and abs(item['delta']) > SUBB_WEIGHT_EPSILON for item in rows)
     risk_pending = bool(last.get('subb_pending_volreg_transition', transition))
-    risk_action = transition and risk_pending and risk_changed
+    blocked = bool(last.get('subb_execution_blocked', False))
+    risk_action = not blocked and transition and risk_pending and risk_changed
     weekly_day = bool(is_signal_day) if is_signal_day is not None else bool(last.get('subb_pending_model_rebalance', pd.Timestamp(result.index[-1]).dayofweek == 3))
     deferred = bool(last.get('subb_model_deferred', False))
-    model_action = (weekly_day or deferred) and bool(last.get('subb_pending_model_rebalance', changed)) and changed
+    model_action = not blocked and (weekly_day or deferred) and bool(last.get('subb_pending_model_rebalance', changed)) and changed
     return {'deferred': deferred, 'changed': changed, 'model_action': model_action, 'risk_action': risk_action, 'actionable': model_action or risk_action, 'weekly_day': weekly_day}
 
 def _v80_map_rebalance_record(record, label):
@@ -10172,6 +10232,10 @@ def _write_v80_subb_overview(w, us_rot_result, *, query_kind='signal', us_intrad
             signal_info[label] = {'is_signal': False, 'signal_text': '状态不可用', 'note': '不生成正式调整指令'}
             continue
         state = _v80_subb_execution_state(result, rows, label, is_signal_day)
+        if bool(result.iloc[-1].get('subb_execution_blocked', False)):
+            w(f'### {label}｜成交量核验未通过\n\n仅保留估值，暂停本次调仓指令。\n\n')
+            signal_info[label] = {'is_signal': False, 'signal_text': '暂停调仓', 'note': '等待成交量核验'}
+            continue
         changed = state['actionable']
         deferred = state['deferred'] and not state['weekly_day'] and changed
         if query_kind in {'params', 'live_params'}:
@@ -13935,13 +13999,12 @@ class CombinedStrategyBase:
             empty.attrs['us_data_status'] = us_status
             return cn_close, empty, empty.copy()
         live_day = pd.Timestamp(_us_input_cutoff)
-        vgit_confirmed = confirmed.get('VGIT')
-        vgit_volume = _vgit_volume_value(vgit_confirmed.at[us_status['asof'], 'volume']) if vgit_confirmed is not None and 'volume' in vgit_confirmed and us_status['asof'] in vgit_confirmed.index else np.nan
-        vgit_liquid = bool(np.isfinite(vgit_volume) and vgit_volume > 0)
-        if not vgit_liquid:
+        blocked = _b_current_volume_faults(confirmed, us_status['asof'])
+        if blocked:
             us_status['status'] = 'historical'
-            us_status['reason'] = (str(us_status.get('reason',''))+'；VGIT 最新确认成交量为零或不可核验，暂停本次新增调仓').strip('；')
-        if include_us_live_snapshot and vgit_liquid and live_day > _expected_us_date and us_status['asof'] == _expected_us_date:
+            us_status['reason'] = (str(us_status.get('reason', '')) + '；' + '、'.join(blocked)
+                                   + ' 最新确认成交量为零或不可核验，暂停本次新增调仓').strip('；')
+        if include_us_live_snapshot and not blocked and live_day > _expected_us_date and us_status['asof'] == _expected_us_date:
             us_raw = _v80_us_live_panel(confirmed, us_raw, _formal_us_history_tickers, live_day, us_status, msg)
         else:
             us_raw = confirmed
