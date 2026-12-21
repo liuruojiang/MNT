@@ -55,8 +55,9 @@ def test_two_b_accounts_drift_and_portfolio_resets_at_query_start(v81, archive):
     assert tuple(full) == tuple(period) == SLEEVES
     for reported, observed in ((full, components), (period, components.loc[start:])):
         nav = (1 + observed).cumprod()
-        expected_b = (nav["B7.8"] + nav["B7.9"]) / 2
-        expected_pv = (nav["Sub-A"] + nav["B7.8"] + nav["B7.9"] + 2 * nav["Sub-C"]) / 5
+        expected_b = nav["B7.8"] * .4 + nav["B7.9"] * .6
+        expected_pv = (nav["Sub-A"] * .20 + nav["B7.8"] * .16
+                       + nav["B7.9"] * .24 + nav["Sub-C"] * .40)
         np.testing.assert_allclose((1 + reported["Sub-B"]).cumprod(), expected_b, rtol=0, atol=1e-12)
         np.testing.assert_allclose((1 + reported["Combined"]).cumprod(), expected_pv, rtol=0, atol=1e-12)
     assert not np.allclose(full["Combined"].loc[start:], period["Combined"], rtol=0, atol=1e-8)
@@ -88,7 +89,8 @@ def test_performance_and_nav_publish_only_abc_and_portfolio(v81, archive, monkey
 
     expected_components = pd.DataFrame({"Sub-A": a, **{name: us[name] for name in us}}).loc[:end]
     expected_nav = (1 + expected_components).cumprod()
-    combined = (expected_nav["Sub-A"] + expected_nav["B7.8"] + expected_nav["B7.9"] + 2 * expected_nav["Sub-C"]) / 5
+    combined = (expected_nav["Sub-A"] * .20 + expected_nav["B7.8"] * .16
+                       + expected_nav["B7.9"] * .24 + expected_nav["Sub-C"] * .40)
     observed_navs = []
     render = v81._render_nav_drawdown_chart
 
@@ -117,3 +119,41 @@ def test_performance_and_nav_publish_only_abc_and_portfolio(v81, archive, monkey
             assert rows["最大回撤"][-1] == pytest.approx((combined / combined.cummax().clip(lower=1) - 1).min())
             workbook.close()
     assert len(observed_navs) == 2
+
+
+@pytest.mark.parametrize("prefix, top, expected", [
+    ("_v80_b78", 3, (5/7, 1.5/7, .5/7)),
+    ("", 2, (3/4, 1/4)),
+])
+def test_b_rank_and_no_amplification(v81, prefix, top, expected):
+    codes = ["QQQ", "GLD", "DBC"][:top]
+    score = pd.Series([3., 2., 1.][:top], index=codes)
+    vol = pd.Series([.1, .2, .4][:top], index=codes)
+    weights = getattr(v81, prefix + "_us_raw_weights")
+    scale = getattr(v81, prefix + "_us_model_b")
+    raw = weights(score, vol, codes, top, 0)
+    np.testing.assert_allclose([raw[c] for c in codes], expected)
+    assert scale(raw, 1.5) == pytest.approx(scale(raw, 1.))
+    assert scale(raw, .5)["BIL"] == pytest.approx(.5)
+    score.iloc[-1] = -1.
+    filtered = weights(score, vol, codes, top, 0)
+    assert filtered["BIL"] == pytest.approx(1/top)
+    assert sum(filtered.values()) == pytest.approx(1.)
+
+
+def test_b_uses_proxy_on_anchor_then_live_and_checks_unheld_members(v81, monkeypatch):
+    dates = pd.date_range("2026-12-14", periods=4)
+    monkeypatch.setattr(v81, "US_ROT_POOL", ["QQQ"])
+    monkeypatch.setattr(v81, "_v80_b78_US_ROT_POOL", ["VGIT"])
+    close = pd.DataFrame(1., index=dates, columns=["QQQ", "VGIT", "BIL"])
+    inputs = {k: close[k] for k in close}
+    for k in close:
+        inputs[v81._B_VOLUME+k] = pd.Series([1, 1, 1, 1], index=dates)
+    inputs[v81._B_VOLUME+"QQQM"] = pd.Series([0, 0, 1], index=dates[1:])
+    inputs[v81._B_VOLUME+"VGIT"].iloc[-1] = 0
+    checked = v81._b_execution_inputs(close, inputs)
+    assert [v81._b_day_ready(checked, d) for d in dates] == [True, True, False, False]
+    assert inputs["QQQ"].notna().all()
+    del inputs[v81._B_VOLUME+"VGIT"]
+    with pytest.raises(ValueError, match="VGIT"):
+        v81._b_execution_inputs(close, inputs)
