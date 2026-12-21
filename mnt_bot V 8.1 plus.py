@@ -219,7 +219,7 @@ SUBB_INFLATION_GATE_TICKERS = ('DBC', 'TLT')
 SUBB_REQUIRED_PRICE_TICKERS = tuple(dict.fromkeys(US_ROT_POOL + ['BIL', 'SPY'] + list(SUBB_INFLATION_GATE_TICKERS)))
 SUBB_REQUIRED_LIVE_PRICE_TICKERS = tuple(US_ROT_ASSETS)
 SUBB_OPTIONAL_MACRO_TICKERS = ('UUP',)
-US_ROT_FUTURES = {'QQQM', 'GLDM'}
+US_ROT_FUTURES = set()
 _ROT_PROXY_TO_LIVE = {cfg['proxy']: live for live, cfg in US_ROT_ASSETS.items()}
 US_ROT_TARGET_VOL = 0.3
 US_ROT_MAX_LEV = 1.5
@@ -4076,7 +4076,7 @@ def _fetch_us_yahoo(ticker, start_date='2003-01-01'):
                 row = {'date': dt, 'close': ac}
                 if cash_audit:
                     row.update(_cash_raw_open=o, _cash_raw_close=c)
-                if ticker == 'VGIT':
+                if ticker in US_ALL_TICKERS:
                     volumes = quote.get('volume')
                     row['volume'] = _vgit_volume_value(volumes[i]) if isinstance(volumes, (list, tuple, np.ndarray)) and len(volumes) == len(timestamps) else np.nan
                 if adj_o is not None:
@@ -4153,7 +4153,7 @@ def _fetch_us_nasdaq_history(ticker, start_date, end_date, *, require_identity=F
     for column in ('open', 'close'):
         frame[column] = pd.to_numeric(frame[column].astype(str).str.replace('[$,]', '', regex=True), errors='coerce')
     columns = ['date', 'open', 'close']
-    if ticker == 'VGIT':
+    if ticker in US_ALL_TICKERS:
         frame['volume'] = frame['volume'].map(_vgit_volume_value) if 'volume' in frame else np.nan
         columns.append('volume')
     return frame[columns].set_index('date').sort_index()
@@ -4318,7 +4318,7 @@ def _merge_same_ticker_gap_prices(primary, fallback, missing_dates, ticker):
                 record[column] = {'raw': fallback_value, 'adjusted': fallback_value * scale}
                 if has_raw and np.isfinite(share_scale) and share_scale > 0:
                     merged.at[date, _US_CASH_RAW_COLUMNS[column]] = fallback_value * share_scale
-        if ticker == 'VGIT' and date in _valid_us_ohlc_index(merged.loc[[date]]):
+        if ticker in US_ALL_TICKERS and date in _valid_us_ohlc_index(merged.loc[[date]]):
             original = _vgit_volume_value(merged.at[date, 'volume']) if 'volume' in merged else np.nan
             backup = _vgit_volume_value(fallback.at[date, 'volume']) if 'volume' in fallback else np.nan
             if np.isfinite(original) and np.isfinite(backup) and (original > 0) != (backup > 0):
@@ -4996,7 +4996,72 @@ def _build_us_open_execution_dict(us_raw):
         proxy_open = us_open[US_ROT_BTC_TICKER]
         price_dates = proxy_open.index.union(us_open['IBIT'].index)
         us_open[US_ROT_BTC_TICKER] = _build_proxy_live_open_spliced_series(proxy_open.reindex(price_dates), us_raw[US_ROT_BTC_TICKER]['close'], us_open['IBIT'], us_raw['IBIT']['close'], name=US_ROT_BTC_TICKER)
+    # Keep the C sleeve's open series unchanged. B uses the actual instrument
+    # on each proxy splice, including the proxy on the anchor session itself.
+    for symbol, bars in us_raw.items():
+        if 'volume' in bars:
+            us_open[_B_VOLUME + symbol] = bars['volume']
     return us_open
+
+
+_B_VOLUME = '__execution_native_volume__'
+_B_READY = '__b_eligible_sessions__'
+
+
+def _b_execution_inputs(close, opens):
+    """Check all listed B members, even if not held. Zero is not missing."""
+    if not isinstance(opens, dict):
+        raise ValueError('B 缺少原生开盘和成交量')
+    sessions = close.index
+    ready = pd.Series(True, index=sessions)
+    result = dict(opens)
+    live_by_proxy = {**_v80_b78_ROT_PROXY_TO_LIVE, **_ROT_PROXY_TO_LIVE}
+
+    def volume(symbol):
+        x = opens.get(_B_VOLUME + symbol)
+        if (not isinstance(x, pd.Series) or not isinstance(x.index, pd.DatetimeIndex)
+                or x.empty or x.index.has_duplicates or not x.index.is_monotonic_increasing
+                or not pd.api.types.is_numeric_dtype(x) or pd.api.types.is_bool_dtype(x)):
+            raise ValueError(f'{symbol} 原生成交量缺失或格式错误')
+        x = x.astype(float)
+        if (not np.isfinite(x).all() or (x < 0).any()
+                or (symbol != US_ROT_BTC_TICKER and not np.equal(x, np.floor(x)).all())):
+            raise ValueError(f'{symbol} 原生成交量无效')
+        return x
+
+    for model in sorted(set(US_ROT_POOL) | set(_v80_b78_US_ROT_POOL) | {'BIL'}):
+        if model not in opens or model not in close or close[model].first_valid_index() is None:
+            raise ValueError(f'{model} B 执行开收盘证据缺失')
+        proxy = US_ROT_EMXC_BT_PROXY if model == 'EMXC' else model
+        live = live_by_proxy.get(model, model)
+        base = volume(proxy)
+        x = base.reindex(sessions).copy()
+        if proxy != live:
+            target = volume(live)
+            overlap = base.index.intersection(target.index)
+            if model == 'EMXC':
+                overlap = overlap[overlap >= US_ROT_EMXC_BT_START]
+            if not len(overlap):
+                raise ValueError(f'{model} 无成交量切换锚点')
+            post = sessions > overlap[0]
+            x.loc[post] = target.reindex(sessions[post]).to_numpy()
+        listed = sessions >= close[model].first_valid_index()
+        if x.loc[listed].isna().any():
+            raise ValueError(f'{model} 缺少已上市交易日成交量证据')
+        px = opens[model].reindex(sessions)
+        executable = listed & x.gt(0)
+        if not np.isfinite(px[executable]).all() or (px[executable] <= 0).any():
+            raise ValueError(f'{model} 可成交日开盘价无效')
+        result[model] = opens[model].where(x.reindex(opens[model].index).gt(0))
+        ready &= ~listed | x.gt(0)
+    result[_B_READY] = frozenset(sessions[ready])
+    return result
+
+
+def _b_day_ready(us_open, day):
+    # Only the isolated non-strict diagnostic helpers lack a basket.
+    return not isinstance(us_open, dict) or _B_READY not in us_open or day in us_open[_B_READY]
+
 
 _TIINGO_TAIL_LOCK = threading.Lock()
 _TIINGO_TAIL_REQUEST_TIMES = []
@@ -5089,7 +5154,7 @@ def _us_verified_tail_prices(ticker, dates, tiingo, nasdaq, primary_raw):
             if day in independent:
                 raise ValueError('Duplicate Nasdaq date')
             independent[day] = [_verified_tail_number(row[k], nasdaq=True) for k in ('open', 'close')]
-            if ticker == 'VGIT': independent_volume[day] = _vgit_volume_value(row.get('volume'))
+            if ticker in US_ALL_TICKERS: independent_volume[day] = _vgit_volume_value(row.get('volume'))
         adjusted, factors, conflicts = [], [], {}
         if set(independent) != set(dates) or len(tiingo) != len(dates):
             raise ValueError('Backup dates do not cover the required session sequence')
@@ -5115,10 +5180,10 @@ def _us_verified_tail_prices(ticker, dates, tiingo, nasdaq, primary_raw):
                         conflicts.setdefault(day.date().isoformat(), {})['raw_' + field] = {
                             'yahoo': original, 'verified': float(raw[position]),
                         }
-            if ticker == 'VGIT':
+            if ticker in US_ALL_TICKERS:
                 value = _vgit_volume_value(row.get('volume')); other = independent_volume.get(day, np.nan)
                 if not np.isfinite(value) or not np.isfinite(other) or (value > 0) != (other > 0):
-                    raise ValueError('VGIT backup volume status unverified or conflicts')
+                    raise ValueError(f'{ticker} backup volume status unverified or conflicts')
                 verified_volume.append(value)
             adjusted.append(adj)
             factors.extend(adj / raw)
@@ -5128,7 +5193,7 @@ def _us_verified_tail_prices(ticker, dates, tiingo, nasdaq, primary_raw):
         # Vendor strings may contain untrusted content. Keep messages local and fixed.
         raise DataSchemaError(f'{ticker} invalid backup dates, prices, identity or corporate actions') from None
     result = pd.DataFrame(adjusted, index=dates, columns=['open', 'close'])
-    if ticker == 'VGIT': result['volume'] = verified_volume
+    if ticker in US_ALL_TICKERS: result['volume'] = verified_volume
     return result, conflicts
 
 
@@ -5178,12 +5243,12 @@ def _repair_us_verified_tiingo_tail(ticker, frame, expected_date):
         if chosen:
             repaired.loc[day, chosen] = verified.loc[day, chosen]
             fields[day_key] = chosen
-    if ticker == 'VGIT':
+    if ticker in US_ALL_TICKERS:
         for day in dates:
             original = _vgit_volume_value(frame.at[day, 'volume']) if 'volume' in frame and day in frame.index else np.nan
             backup = _vgit_volume_value(verified.at[day, 'volume'])
             if np.isfinite(original) and (original > 0) != (backup > 0):
-                raise DataSchemaError('VGIT Yahoo/verified backup volume status conflict')
+                raise DataSchemaError(f'{ticker} Yahoo/verified backup volume status conflict')
             if not np.isfinite(original): repaired.at[day, 'volume'] = backup
     if ticker == 'EMXC' and 'raw_open' in frame:
         repaired.loc[dates[3:], 'raw_open'] = [float(row['open']) for row in tiingo[3:]]
@@ -6436,6 +6501,24 @@ def _bj_naive_to_utc(now):
         return now.astimezone(timezone.utc)
     return (now - timedelta(hours=8)).replace(tzinfo=timezone.utc)
 
+B_RANK_FACTORS = {'B7.8': (50, 30, 20), 'B7.9': (60, 40)}
+
+
+def _b_rank_tilt(raw, scores, pool, factors, top_n):
+    """Retain the absolute-momentum cash allocation before caps and VolReg."""
+    if top_n != len(factors):
+        raise ValueError('Unexpected B rank count')
+    ranked = sorted((k for k in raw if k != 'BIL' and raw[k] > 0),
+                    key=lambda k: (-scores[k], pool.index(k)))
+    if len(ranked) > 1:
+        tilted = [raw[k] * factors[i] for i, k in enumerate(ranked)]
+        total = sum(tilted)
+        budget = 1 - raw.get('BIL', 0.)
+        for k, value in zip(ranked, tilted):
+            raw[k] = value / total * budget
+    return raw
+
+
 def _us_raw_weights(mom_row, vol_row, ranking_codes, top_n, abs_threshold, prev_risky=None, threshold=1.0):
     available = {}
     for a in ranking_codes:
@@ -6489,7 +6572,7 @@ def _us_raw_weights(mom_row, vol_row, ranking_codes, top_n, abs_threshold, prev_
         raw = {a: v / total_iv * share for a, v in iv.items()}
     if bil_w > 0:
         raw['BIL'] = bil_w
-    return raw
+    return _b_rank_tilt(raw, mom_row, ranking_codes, B_RANK_FACTORS['B7.9'], top_n)
 
 def _us_model_b(raw_w, scale):
     act = {}
@@ -6812,7 +6895,7 @@ def run_us_rotation_mix(close_df, ranking_codes, top_n=US_ROT_TOP_N, abs_thresho
         if len(hist) >= US_ROT_VOL_WINDOW:
             rv = np.std(hist[-US_ROT_VOL_WINDOW:], ddof=1) * np.sqrt(US_TRADING_DAYS)
             scale = min(max(US_ROT_TARGET_VOL / rv, 0.05), US_ROT_MAX_LEV) if rv > 0.001 else US_ROT_MAX_LEV
-        if pending_act is not None:
+        if pending_act is not None and _b_day_ready(us_open, close_df.index[i]):
             open_assets = _active_weight_assets(holdings, pending_act)
             open_row = _us_open_row(close_df.index[i], open_assets, us_open, close_df, strict=strict_open_execution, context='Sub-B official rotation')
             overnight = _us_weighted_return(holdings, close_df.iloc[i - 1], open_row)
@@ -6896,7 +6979,7 @@ def run_subb_v75_ema_base7_rotation(close_df, base_codes=None, half_life=SUBB_V7
     rows, hist = ([], [])
     for i in range(start_idx, len(close_df)):
         scale = _subb_v75_ema_scale_from_hist(hist)
-        if pending_act is not None:
+        if pending_act is not None and _b_day_ready(us_open, close_df.index[i]):
             open_assets = _active_weight_assets(holdings, pending_act)
             open_row = _us_open_row(close_df.index[i], open_assets, us_open, close_df, strict=strict_open_execution, context='Sub-B EMA rotation')
             overnight = _us_weighted_return(holdings, close_df.iloc[i - 1], open_row)
@@ -7211,7 +7294,7 @@ def run_v78_subb_new_line(close_df, line='bias', us_open=None, strict_open_execu
         else:
             rv = np.nan
             scale = 1.0
-        if pending_act is not None:
+        if pending_act is not None and _b_day_ready(us_open, dt):
             open_assets = _active_weight_assets(holdings, pending_act)
             open_row = _us_open_row(dt, open_assets, us_open, close_df, strict=strict_open_execution, context=f'Sub-B V7.9 {line} rotation')
             overnight = _us_weighted_return(holdings, close_df.iloc[i - 1], open_row)
@@ -7932,7 +8015,7 @@ _v80_b78_US_ROT_POOL = _v80_b78_US_ROT_BASE_POOL + _v80_b78_US_ROT_MACRO_POOL
 _v80_b78_SUBB_INFLATION_GATE_TICKERS = ('DBC', 'TLT', 'UUP')
 _v80_b78_SUBB_REQUIRED_PRICE_TICKERS = tuple(dict.fromkeys(_v80_b78_US_ROT_POOL + ['BIL', 'SPY'] + list(_v80_b78_SUBB_INFLATION_GATE_TICKERS)))
 _v80_b78_SUBB_REQUIRED_LIVE_PRICE_TICKERS = tuple(_v80_b78_US_ROT_ASSETS)
-_v80_b78_US_ROT_FUTURES = {'QQQM', 'GLDM'}
+_v80_b78_US_ROT_FUTURES = set()
 _v80_b78_ROT_PROXY_TO_LIVE = {cfg['proxy']: live for live, cfg in _v80_b78_US_ROT_ASSETS.items()}
 _v80_b78_US_ROT_TARGET_VOL = 0.25
 _v80_b78_US_ROT_MAX_LEV = 1.5
@@ -8146,7 +8229,7 @@ def _v80_b78_us_raw_weights(mom_row, vol_row, ranking_codes, top_n, abs_threshol
         raw = {a: v / total_iv * share for a, v in iv.items()}
     if bil_w > 0:
         raw['BIL'] = bil_w
-    return raw
+    return _b_rank_tilt(raw, mom_row, ranking_codes, B_RANK_FACTORS['B7.8'], top_n)
 
 def _v80_b78_us_model_b(raw_w, scale):
     act = {}
@@ -8234,7 +8317,7 @@ def _v80_b78_run_us_rotation_mix(close_df, ranking_codes, top_n=3, abs_threshold
         if len(hist) >= _v80_b78_US_ROT_VOL_WINDOW:
             rv = np.std(hist[-_v80_b78_US_ROT_VOL_WINDOW:], ddof=1) * np.sqrt(_v80_b78_US_TRADING_DAYS)
             scale = min(max(_v80_b78_US_ROT_TARGET_VOL / rv, 0.05), _v80_b78_US_ROT_MAX_LEV) if rv > 0.001 else _v80_b78_US_ROT_MAX_LEV
-        if pending_act is not None:
+        if pending_act is not None and _b_day_ready(us_open, close_df.index[i]):
             open_assets = _v80_b78_active_weight_assets(holdings, pending_act)
             open_row = _v80_b78_us_open_row(close_df.index[i], open_assets, us_open, close_df, strict=strict_open_execution, context='Sub-B official rotation')
             overnight = _v80_b78_us_weighted_return(holdings, close_df.iloc[i - 1], open_row)
@@ -8318,7 +8401,7 @@ def _v80_b78_run_subb_v75_ema_base7_rotation(close_df, base_codes=None, half_lif
     rows, hist = ([], [])
     for i in range(start_idx, len(close_df)):
         scale = _v80_b78_subb_v75_ema_scale_from_hist(hist)
-        if pending_act is not None:
+        if pending_act is not None and _b_day_ready(us_open, close_df.index[i]):
             open_assets = _v80_b78_active_weight_assets(holdings, pending_act)
             open_row = _v80_b78_us_open_row(close_df.index[i], open_assets, us_open, close_df, strict=strict_open_execution, context='Sub-B EMA rotation')
             overnight = _v80_b78_us_weighted_return(holdings, close_df.iloc[i - 1], open_row)
@@ -8491,7 +8574,7 @@ def _v80_b78_run_v78_subb_new_line(close_df, line='bias', us_open=None, strict_o
         else:
             rv = np.nan
             scale = 1.0
-        if pending_act is not None:
+        if pending_act is not None and _b_day_ready(us_open, dt):
             open_assets = _v80_b78_active_weight_assets(holdings, pending_act)
             open_row = _v80_b78_us_open_row(dt, open_assets, us_open, close_df, strict=strict_open_execution, context=f'Sub-B V7.8 {line} rotation')
             overnight = _v80_b78_us_weighted_return(holdings, close_df.iloc[i - 1], open_row)
@@ -8760,7 +8843,7 @@ def _v80_b78_write_v78_subb_param_tables(w):
     w('| V7.8 NAV成本口径 | **component-net** | V7.7 official+EMA account-level blend is pre-netted before entering V7.8 as the 50% V7.7 component; Bias/LogVol are separately netted V7.8 components. Displayed aggregate target is for execution review and may have lower account-level net turnover. |\n')
     w(f'| 最小调仓幅度 | **{_v80_b78_US_ROT_MIN_TURNOVER:.0%}** | 低于阈值不调 |\n')
     w(f'| 调仓保护 | **{_v80_b78_US_ROT_REBALANCE_THRESHOLD}x** | 逐窗口挑战者保护；新资产需超过最弱在位者{_v80_b78_US_ROT_REBALANCE_THRESHOLD:.2f}x才允许替换 |\n')
-    w(f'| 可加杠杆ETF | **QQQM/GLDM** | US_ROT_FUTURES={sorted(_v80_b78_US_ROT_FUTURES)}；只放大自己那一份，不承接其他ETF杠杆缺口 |\n')
+    w(f'| 可加杠杆ETF | **无** | US_ROT_FUTURES={sorted(_v80_b78_US_ROT_FUTURES)}；保留缩仓，不加杠杆 |\n')
     w(f'| 目标年化波动率/最大杠杆 | **{_v80_b78_US_ROT_TARGET_VOL:.0%} / {_v80_b78_US_ROT_MAX_LEV:.1f}x** | 各腿按自己的波动率口径计算scale |\n')
     w(f'| 交易成本 | **{_v80_b78_US_ROT_COMMISSION:.1%}** | 单边手续费 |\n')
     w(f'| 信号频率 | **周度** | 每周最后一个交易日(≤周四) |\n')
@@ -8779,17 +8862,17 @@ def _v80_b78_write_v78_subb_param_tables(w):
     w(f'| EMA半衰期 / 阈值 | **hl{_v80_b78_SUBB_V75_EMA_HALF_LIFE} / {_v80_b78_SUBB_V75_EMA_ABS_THRESHOLD:.0%}** | 使用年化EWM日收益 |\n')
     w(f'| EMA腿VolScale | **{_v80_b78_SUBB_V75_EMA_VOL_MODE}** | 目标波动率scale用6个月EWMA已实现波动率，半衰期{_v80_b78_SUBB_V75_EMA_VOL_HALFLIFE_DAYS}日 |\n')
     w(f'| 波动率窗口(权重) | **{_v80_b78_US_ROT_VOL_LB}日rolling** | 资产反波动率权重仍用rolling口径 |\n')
-    w(f'| target-vol / 最大杠杆 | **{_v80_b78_US_ROT_TARGET_VOL:.0%} / {_v80_b78_US_ROT_MAX_LEV:.1f}x** | 本腿独立scale；低波动只放大QQQM/GLDM自身权重 |\n')
+    w(f'| target-vol / 最大杠杆 | **{_v80_b78_US_ROT_TARGET_VOL:.0%} / {_v80_b78_US_ROT_MAX_LEV:.1f}x** | 本腿独立scale；实际倍率最高1倍 |\n')
     w('\n**Bias腿参数**\n\n')
     w('| 参数 | 值 | 说明 |\n|:-|:-|:-|\n')
     w('| 排名池 | **US_ROT_POOL全池** | 不受通胀开关裁剪；UUP/DBMF/KMLM始终参与排名 |\n')
     w('| score口径 | **price/MA160,260,390 = 3/2/1加权** | 按price/MA(lb)-1排名；不是官方腿动量窗口 |\n')
-    w(f'| target-vol / 窗口 / 最大杠杆 | **{_v80_b78_V78_SUBB_BIAS_TARGET_VOL:.0%} / {_v80_b78_V78_SUBB_BIAS_VOL_WINDOW}日 / max{_v80_b78_V78_SUBB_BIAS_MAX_LEV:g}x** | 本腿独立scale；低波动只放大QQQM/GLDM自身权重 |\n')
+    w(f'| target-vol / 窗口 / 最大杠杆 | **{_v80_b78_V78_SUBB_BIAS_TARGET_VOL:.0%} / {_v80_b78_V78_SUBB_BIAS_VOL_WINDOW}日 / max{_v80_b78_V78_SUBB_BIAS_MAX_LEV:g}x** | 本腿独立scale；实际倍率最高1倍 |\n')
     w('\n**LogVol腿参数**\n\n')
     w('| 参数 | 值 | 说明 |\n|:-|:-|:-|\n')
     w('| 排名池 | **US_ROT_POOL全池** | 不受通胀开关裁剪；UUP/DBMF/KMLM始终参与排名 |\n')
     w('| score口径 | **log return 120/200/320 = 60%/30%/10%** | 独立于官方腿160/260/390窗口 |\n')
-    w(f'| target-vol / 窗口 / 最大杠杆 | **{_v80_b78_V78_SUBB_LOGVOL_TARGET_VOL:.0%} / {_v80_b78_V78_SUBB_LOGVOL_VOL_WINDOW}日 / max{_v80_b78_V78_SUBB_LOGVOL_MAX_LEV:g}x** | 本腿独立scale；低波动只放大QQQM/GLDM自身权重 |\n')
+    w(f'| target-vol / 窗口 / 最大杠杆 | **{_v80_b78_V78_SUBB_LOGVOL_TARGET_VOL:.0%} / {_v80_b78_V78_SUBB_LOGVOL_VOL_WINDOW}日 / max{_v80_b78_V78_SUBB_LOGVOL_MAX_LEV:g}x** | 本腿独立scale；实际倍率最高1倍 |\n')
     w(f"\n资产池: **{n_etfs}只** | {', '.join(etf_labels)}\n")
 
 def _v80_b78_us_weighted_return(weights, prev_prices, curr_prices):
@@ -8954,8 +9037,9 @@ def _v80_b78_apply_vol_regime_overlay(us_rot_result, spy_close, close_df=None, u
     ratio_shifted = vol_ratio.shift(1)
     defense_state = False
     mask_values = []
-    for value in ratio_shifted:
-        defense_state = _v80_b78_volreg_next_cash_state(defense_state, value)
+    for date, value in ratio_shifted.items():
+        if _b_day_ready(us_open, date):
+            defense_state = _v80_b78_volreg_next_cash_state(defense_state, value)
         mask_values.append(defense_state)
     mask = pd.Series(mask_values, index=us_rot_result.index, dtype=bool)
     result = us_rot_result.copy()
@@ -9006,7 +9090,17 @@ def _v80_b78_apply_vol_regime_overlay(us_rot_result, spy_close, close_df=None, u
         gross_ret = float(base_ret.loc[dt])
         if has_open_execution_prices:
             adjusted_assets = [asset for asset in _v80_b78_volreg_scaled_assets_in(assets) if float((prev_removed or {}).get(asset, 0.0) or 0.0) > 1e-12 or float(removed_w.get(asset, 0.0) or 0.0) > 1e-12]
-            if adjusted_assets:
+            if adjusted_assets and not _b_day_ready(us_open, dt):
+                # No model transaction: the already-held defensive BIL lots
+                # and risk lots mark close-to-close without an invented open.
+                prev_close = close_aligned.iloc[pos - 1]
+                cur_close = close_aligned.loc[dt]
+                for asset in adjusted_assets:
+                    old_removed = float((prev_removed or {}).get(asset, 0.0) or 0.0)
+                    new_removed = float(removed_w.get(asset, 0.0) or 0.0)
+                    if not np.isclose(old_removed,new_removed,rtol=0,atol=1e-12):raise RuntimeError('B blocked-day defense changed holdings')
+                    if old_removed>1e-12:gross_ret += old_removed*(_v80_b78_subb_price_return('BIL',prev_close,cur_close)-_v80_b78_subb_price_return(asset,prev_close,cur_close))
+            elif adjusted_assets:
                 open_row = _v80_b78_us_open_row(dt, ['BIL', *adjusted_assets], us_open, close_aligned, strict=strict_open_execution, context='Sub-B VolReg equity defense')
                 prev_close = close_aligned.iloc[pos - 1] if pos > 0 else close_aligned.loc[dt]
                 cur_close = close_aligned.loc[dt]
@@ -9222,14 +9316,21 @@ def _v80_rebuild_subb_self_financing(us_rot_result, close_df, us_open, strict_op
         return (proposed, fee_total, traded_total)
     lots, debt = target_lots(model_rows[0], 1.0, bool(defense_states[0]))
     output = []
+    queued_model = False
     for pos, date in enumerate(result.index):
         row = result.iloc[pos]
         current_prices = close_df.loc[date]
         prior_dates = close_df.index[close_df.index < date]
         previous_date = result.index[pos - 1] if pos else prior_dates[-1] if len(prior_dates) else None
         start_nav = sum(lots.values()) - debt
-        model_execution = pos > 0 and (bool(signal_flags[pos - 1]) or model_rows[pos] != model_rows[pos - 1])
-        risk_execution = pos > 0 and bool(defense_states[pos]) != bool(defense_states[pos - 1])
+        ready = _b_day_ready(us_open, date)
+        model_requested = pos > 0 and (queued_model or bool(signal_flags[pos - 1]) or model_rows[pos] != model_rows[pos - 1])
+        risk_requested = pos > 0 and bool(defense_states[pos]) != bool(defense_states[pos - 1])
+        if not ready and pos > 0:
+            if model_rows[pos] != model_rows[pos - 1] or risk_requested:raise RuntimeError('B blocked-day model or defense changed')
+        model_execution = ready and model_requested
+        risk_execution = ready and risk_requested
+        queued_model = bool(model_requested and not ready)
         fee = traded = financing = 0.0
         open_nav = start_nav
         execution_before = execution_after = None
@@ -9258,7 +9359,7 @@ def _v80_rebuild_subb_self_financing(us_rot_result, close_df, us_open, strict_op
             raise ValueError(f'Sub-B self-financing account equity invalid on {date}')
         actual = {asset: value / nav for asset, value in aggregate(lots).items()}
         next_defense = next_defense_func(bool(defense_states[pos]), row.get('volreg_ratio', np.nan)) if 'volreg_defense' in result.columns else False
-        pending_model = bool(signal_flags[pos])
+        pending_model = bool(signal_flags[pos]) or queued_model
         pending_risk = bool(next_defense) != bool(defense_states[pos])
         if pending_model:
             target_weights = _subb_weights_from_prefixes(row, ('model_target_w_', 'target_w_'), assets)
@@ -9269,7 +9370,7 @@ def _v80_rebuild_subb_self_financing(us_rot_result, close_df, us_open, strict_op
             next_lots = lots
         execution_target = {asset: value / nav for asset, value in aggregate(next_lots).items()}
         net_return = nav / start_nav - 1
-        record = {'return': net_return, 'subb_account_nav': nav, 'subb_account_start_nav': start_nav, 'subb_account_open_nav': open_nav, 'subb_account_borrow_value': debt, 'subb_account_asset_value': sum(lots.values()), 'subb_account_fee_value': fee, 'subb_account_financing_value': financing, 'subb_effective_turnover': traded / open_nav, 'subb_effective_cost': fee / start_nav, 'subb_financing_cost': financing / start_nav, 'subb_account_gross_return': net_return + (fee + financing) / start_nav, 'return_before_subb_execution_cost': net_return + fee / start_nav, 'subb_gross_exposure': sum((v for a, v in actual.items() if a != 'CASH')), 'subb_model_execution': model_execution, 'subb_volreg_execution': risk_execution, 'subb_pending_model_rebalance': pending_model, 'subb_pending_volreg_transition': pending_risk, 'subb_pending_execution': pending_model or pending_risk, 'effective_rebalanced': traded > 1e-12}
+        record = {'return': net_return, 'subb_account_nav': nav, 'subb_account_start_nav': start_nav, 'subb_account_open_nav': open_nav, 'subb_account_borrow_value': debt, 'subb_account_asset_value': sum(lots.values()), 'subb_account_fee_value': fee, 'subb_account_financing_value': financing, 'subb_effective_turnover': traded / open_nav, 'subb_effective_cost': fee / start_nav, 'subb_financing_cost': financing / start_nav, 'subb_account_gross_return': net_return + (fee + financing) / start_nav, 'return_before_subb_execution_cost': net_return + fee / start_nav, 'subb_gross_exposure': sum((v for a, v in actual.items() if a != 'CASH')), 'subb_model_execution': model_execution, 'subb_volreg_execution': risk_execution, 'subb_pending_model_rebalance': pending_model, 'subb_pending_volreg_transition': pending_risk, 'subb_pending_execution': pending_model or pending_risk, 'subb_execution_blocked': not ready, 'subb_model_deferred': queued_model, 'effective_rebalanced': traded > 1e-12}
         for asset in assets:
             for prefix in ('w_', 'actual_w_', 'effective_w_'):
                 record[prefix + asset] = actual[asset]
@@ -9624,8 +9725,8 @@ def _v80_b78_extract_subb_volreg_rebalances(us_rot_result, us_rot_close=None, us
             action = row.get('volreg_action', '')
             records.append({'日期': date.strftime('%Y-%m-%d'), '北京时间': _v80_b78_beijing_time_str(date, 'US', 'open'), '策略': 'Sub-B VolReg', '日期口径': 'execution_day', '卖出': '; '.join(sells) if sells else '—', '卖出价格': '; '.join(sell_prices) if sell_prices else None, '买入': '; '.join(buys) if buys else '—', '买入价格': '; '.join(buy_prices) if buy_prices else None, '说明': action})
     return records
-V80_SUBB_V78_SLEEVE_WEIGHT = 0.5
-V80_SUBB_V79_SLEEVE_WEIGHT = 0.5
+V80_SUBB_V78_SLEEVE_WEIGHT = 0.4
+V80_SUBB_V79_SLEEVE_WEIGHT = 0.6
 V80_SUBB_V78_TOP_N = 3
 SUBB_VARIANT_WEIGHTS = {'B7.8': V80_SUBB_V78_SLEEVE_WEIGHT, 'B7.9': V80_SUBB_V79_SLEEVE_WEIGHT}
 V80_SUBB_V78_PORTFOLIO_WEIGHT = COMBINED_WEIGHTS['Sub-B'] * SUBB_VARIANT_WEIGHTS['B7.8']
@@ -9703,11 +9804,17 @@ def _run_v80_subb_v78(us_rot_close, us_open=None, strict_open_execution=True):
     return _v80_b78_rebuild_subb_account_execution_costs(result, close_df=us_rot_close, us_open=us_open, strict_open_execution=strict_open_execution)
 
 def _run_v80_subb_variants(us_rot_close, us_open=None, strict_open_execution=True):
+    if strict_open_execution or any(str(k).startswith(_B_VOLUME) for k in (us_open or {})):
+        us_open = _b_execution_inputs(us_rot_close, us_open)
     b79 = _run_v80_subb_v79(us_rot_close, us_open=us_open, strict_open_execution=strict_open_execution)
     b78 = _run_v80_subb_v78(us_rot_close, us_open=us_open, strict_open_execution=strict_open_execution)
+    for label, result in [('B7.8', b78), ('B7.9', b79)]:
+        debt = result['subb_account_borrow_value'] / result['subb_account_nav']
+        if not np.isfinite(debt).all() or debt.max() >= 1e-10:
+            raise ValueError(f'{label} 出现未允许的融资')
     b79.attrs['v80_b78'] = b78
     b79.attrs['v80_subb_weights'] = {'B7.8': V80_SUBB_V78_SLEEVE_WEIGHT, 'B7.9': V80_SUBB_V79_SLEEVE_WEIGHT}
-    b79.attrs['v80_execution_boundary'] = 'B7.8 and B7.9 are independent after-cost subaccounts; portfolio/PV uses 50%/50% inside Sub-B'
+    b79.attrs['v80_execution_boundary'] = 'B7.8 and B7.9 are independent after-cost subaccounts; portfolio/PV uses 40%/60% inside Sub-B'
     return b79
 
 def _v80_subb_results(us_rot_result):
@@ -9922,8 +10029,9 @@ def _v80_subb_execution_state(result, rows, label, is_signal_day=None):
     risk_pending = bool(last.get('subb_pending_volreg_transition', transition))
     risk_action = transition and risk_pending and risk_changed
     weekly_day = bool(is_signal_day) if is_signal_day is not None else bool(last.get('subb_pending_model_rebalance', pd.Timestamp(result.index[-1]).dayofweek == 3))
-    model_action = weekly_day and bool(last.get('subb_pending_model_rebalance', changed)) and changed
-    return {'changed': changed, 'model_action': model_action, 'risk_action': risk_action, 'actionable': model_action or risk_action, 'weekly_day': weekly_day}
+    deferred = bool(last.get('subb_model_deferred', False))
+    model_action = (weekly_day or deferred) and bool(last.get('subb_pending_model_rebalance', changed)) and changed
+    return {'deferred': deferred, 'changed': changed, 'model_action': model_action, 'risk_action': risk_action, 'actionable': model_action or risk_action, 'weekly_day': weekly_day}
 
 def _v80_map_rebalance_record(record, label):
     out = dict(record)
@@ -10024,7 +10132,7 @@ def _write_v80_subb_risk_chain(w, result, label):
     leg_parts = []
     for item in _v80_subb_risk_leg_rows(result, label):
         rv_text = f"{float(item['realized_vol']):.1%}" if pd.notna(item['realized_vol']) else '样本不足'
-        scale_text = f"{float(item['scale']):.2f}x" if pd.notna(item['scale']) else '字段缺失'
+        scale_text = f"{min(1., float(item['scale'])):.2f}x" if pd.notna(item['scale']) else '字段缺失'
         leg_parts.append(f"{item['leg']} {rv_text}/{scale_text}")
     w('\n关键风控：\n\n')
     w('- 四腿已实现波动/VolScale（各腿独立）：' + '｜'.join(leg_parts) + '\n')
@@ -10041,6 +10149,7 @@ def _write_v80_subb_overview(w, us_rot_result, *, query_kind='signal', us_intrad
     us_intraday = us_intraday or bool(getattr(us_rot_close, 'attrs', {}).get('us_data_status', {}).get('intraday_snapshot'))
     w('## 🇺🇸 B策略总览｜B7.8 / B7.9独立账户\n\n')
     w(f"> B策略初始权重{COMBINED_WEIGHTS['Sub-B']:.0%}，B7.8/B7.9 初始分账比例为 {SUBB_VARIANT_WEIGHTS['B7.8']:.0%}/{SUBB_VARIANT_WEIGHTS['B7.9']:.0%}。两账户独立计算、扣费和执行，此后比例随净值自然漂移。\n\n")
+    w('> B 不加杠杆，只允许波动率缩仓。逆波动率权重按排名乘以 B7.8 的 50/30/20 或 B7.9 的 60/40，再归一到原风险仓。全 B 篮子成交量核验通过后执行，零成交顺延。\n\n')
     w('> 执行时序：**常规周四收盘确认周度信号，下一美股交易日（通常周五）开盘执行**；VolReg风控每日收盘检查，确认进入或恢复后于下一美股交易日开盘执行。盘中目标均须等收盘确认；非周度日的普通模型变化不执行。遇休市按实际交易日调整。\n\n')
     variants = [('B7.8', us_rot_result.attrs.get('v80_b78') if us_rot_result is not None else None), ('B7.9', us_rot_result)]
     signal_info = {}
@@ -10064,8 +10173,11 @@ def _write_v80_subb_overview(w, us_rot_result, *, query_kind='signal', us_intrad
             continue
         state = _v80_subb_execution_state(result, rows, label, is_signal_day)
         changed = state['actionable']
+        deferred = state['deferred'] and not state['weekly_day'] and changed
         if query_kind in {'params', 'live_params'}:
             mark, status_text, target_title = ('🔴' if changed else '🟢', '执行目标变化' if changed else '执行目标维持', '下一执行目标')
+        elif deferred:
+            mark, status_text, target_title = ('🟡', '零成交顺延', '待补执行目标')
         elif state['risk_action']:
             mark, status_text, target_title = ('🟡' if us_intraday else '🔴', 'VolReg盘中假设调整' if us_intraday else 'VolReg收盘确认调整', '盘中假设目标' if us_intraday else '下一开盘风控目标')
         elif is_signal_day is False:
@@ -10106,10 +10218,10 @@ def _write_v80_subb_overview(w, us_rot_result, *, query_kind='signal', us_intrad
                 window, ema_window = (US_ROT_VOL_WINDOW, SUBB_V75_EMA_VOL_HALFLIFE_DAYS)
                 bias_config = _v79_subb_new_line_risk_parameters('bias')
                 logvol_config = _v79_subb_new_line_risk_parameters('logvol')
-            w('| 腿 | 目标波动 | 波动估计 | 杠杆上限 |\n|:-|------:|:-|------:|\n')
+            w('| 腿 | 目标波动 | 波动估计 | 实际倍率上限 |\n|:-|------:|:-|------:|\n')
             for leg, config, mode in [('官方', (target_vol, window, max_lev), '滚动窗口'), ('EMA', (target_vol, ema_window, max_lev), 'EWMA半衰期'), ('Bias', bias_config, '滚动窗口'), ('LogVol', logvol_config, '滚动窗口')]:
                 target, days, cap = config
-                w(f'| {leg} | {target:.0%} | {mode}{days}日 | {cap:.2f}x |\n')
+                w(f'| {leg} | {target:.0%} | {mode}{days}日 | {min(1., cap):.2f}x |\n')
             w('\n')
         if rows:
             w(f'| ETF | 当前已生效 | {target_title} | 调整量 |\n')
@@ -10124,6 +10236,8 @@ def _write_v80_subb_overview(w, us_rot_result, *, query_kind='signal', us_intrad
         _write_v80_subb_risk_chain(w, result, label)
         if query_kind in {'params', 'live_params'}:
             action = '本页只核对参数；实际操作以“实时信号”为准。'
+        elif deferred:
+            action = '前次调仓因零成交顺延，待全篮子具备成交条件后按最新确认目标执行。盘中仅供参考。'
         elif state['risk_action']:
             if us_intraday:
                 action = 'VolReg当前仅为盘中假设；现在不执行，等待收盘确认。确认后于下一美股交易日开盘执行。'
@@ -10145,7 +10259,9 @@ def _write_v80_subb_overview(w, us_rot_result, *, query_kind='signal', us_intrad
         if query_kind not in {'params', 'live_params'}:
             w(f'\n**现在怎么做：{action}**\n\n')
         confirmed = bool(state['actionable'] and (not us_intraday))
-        if state['risk_action']:
+        if deferred:
+            note = '独立账户；零成交顺延，待全篮子可成交'
+        elif state['risk_action']:
             note = '独立账户；VolReg盘中假设，等待收盘确认' if us_intraday else '独立账户；VolReg收盘确认，下一美股交易日开盘执行'
         elif is_signal_day is False:
             note = '独立账户；非周度信号日，仅供参考，不执行'
@@ -10598,7 +10714,7 @@ def _write_v78_subb_param_tables(w):
     w('| V7.9 NAV成本口径 | **final-account net** | 四腿与VolReg先合成最终账户目标，再按相邻最终有效仓位净变化只收一次成交成本；组件腿成本仅作诊断，不重复扣费。 |\n')
     w(f'| 最小调仓幅度 | **{US_ROT_MIN_TURNOVER:.0%}** | 低于阈值不调 |\n')
     w(f'| 调仓保护 | **{US_ROT_REBALANCE_THRESHOLD}x** | 逐窗口挑战者保护；新资产需超过最弱在位者{US_ROT_REBALANCE_THRESHOLD:.2f}x才允许替换 |\n')
-    w(f'| 可加杠杆ETF | **QQQM/GLDM** | US_ROT_FUTURES={sorted(US_ROT_FUTURES)}；只放大自己那一份，不承接其他ETF杠杆缺口 |\n')
+    w(f'| 可加杠杆ETF | **无** | US_ROT_FUTURES={sorted(US_ROT_FUTURES)}；保留缩仓，不加杠杆 |\n')
     w(f'| 目标年化波动率/最大杠杆 | **{US_ROT_TARGET_VOL:.0%} / {US_ROT_MAX_LEV:.1f}x** | 各腿按自己的波动率口径计算scale |\n')
     w(f'| 交易成本 | **{US_ROT_COMMISSION:.1%}** | 单边手续费 |\n')
     w(f'| 毛敞口>100%融资 | **{US_ROT_FINANCING_BENCHMARK}+{US_ROT_FINANCING_SPREAD_BPS}bp** | 按最终账户超额毛敞口逐日扣除，可通过US_ROT_FINANCING_SPREAD_BPS配置 |\n')
@@ -10619,17 +10735,17 @@ def _write_v78_subb_param_tables(w):
     w(f'| EMA半衰期 / 阈值 | **hl{SUBB_V75_EMA_HALF_LIFE} / {SUBB_V75_EMA_ABS_THRESHOLD:.0%}** | 使用年化EWM日收益 |\n')
     w(f'| EMA腿VolScale | **{SUBB_V75_EMA_VOL_MODE}** | 目标波动率scale用6个月EWMA已实现波动率，半衰期{SUBB_V75_EMA_VOL_HALFLIFE_DAYS}日 |\n')
     w(f'| 波动率窗口(权重) | **{US_ROT_VOL_LB}日rolling** | 资产反波动率权重仍用rolling口径 |\n')
-    w(f'| target-vol / 最大杠杆 | **{US_ROT_TARGET_VOL:.0%} / {US_ROT_MAX_LEV:.1f}x** | 本腿独立scale；低波动只放大QQQM/GLDM自身权重 |\n')
+    w(f'| target-vol / 最大杠杆 | **{US_ROT_TARGET_VOL:.0%} / {US_ROT_MAX_LEV:.1f}x** | 本腿独立scale；实际倍率最高1倍 |\n')
     w('\n**Bias腿参数**\n\n')
     w('| 参数 | 值 | 说明 |\n|:-|:-|:-|\n')
     w('| 排名池 | **US_ROT_POOL全池** | 不受通胀开关裁剪；DBMF/KMLM始终参与排名 |\n')
     w('| score口径 | **price/MA160,260,390 = 3/2/1加权** | 按price/MA(lb)-1排名；不是官方腿动量窗口 |\n')
-    w('| target-vol / 窗口 / 最大杠杆 | **25% / 40日 / max1.5x** | 本腿独立scale；低波动只放大QQQM/GLDM自身权重 |\n')
+    w('| target-vol / 窗口 / 最大杠杆 | **25% / 40日 / max1.5x** | 本腿独立scale；实际倍率最高1倍 |\n')
     w('\n**LogVol腿参数**\n\n')
     w('| 参数 | 值 | 说明 |\n|:-|:-|:-|\n')
     w('| 排名池 | **US_ROT_POOL全池** | 不受通胀开关裁剪；DBMF/KMLM始终参与排名 |\n')
     w('| score口径 | **log return 120/200/320 = 60%/30%/10%** | 独立于官方腿160/260/390窗口 |\n')
-    w('| target-vol / 窗口 / 最大杠杆 | **30% / 40日 / max1.25x** | 本腿独立scale；低波动只放大QQQM/GLDM自身权重 |\n')
+    w('| target-vol / 窗口 / 最大杠杆 | **30% / 40日 / max1.25x** | 本腿独立scale；实际倍率最高1倍 |\n')
     w(f"\n资产池: **{n_etfs}只** | {', '.join(etf_labels)}\n")
 
 def _write_v78_suba_param_tables(w):
@@ -11043,8 +11159,9 @@ def apply_vol_regime_overlay(us_rot_result, spy_close, close_df=None, us_open=No
     ratio_shifted = vol_ratio.shift(1)
     defense_state = False
     mask_values = []
-    for value in ratio_shifted:
-        defense_state = _volreg_next_cash_state(defense_state, value)
+    for date, value in ratio_shifted.items():
+        if _b_day_ready(us_open, date):
+            defense_state = _volreg_next_cash_state(defense_state, value)
         mask_values.append(defense_state)
     mask = pd.Series(mask_values, index=us_rot_result.index, dtype=bool)
     result = us_rot_result.copy()
@@ -11095,7 +11212,17 @@ def apply_vol_regime_overlay(us_rot_result, spy_close, close_df=None, us_open=No
         gross_ret = float(base_ret.loc[dt])
         if has_open_execution_prices:
             adjusted_assets = [asset for asset in _volreg_scaled_assets_in(assets) if float((prev_removed or {}).get(asset, 0.0) or 0.0) > 1e-12 or float(removed_w.get(asset, 0.0) or 0.0) > 1e-12]
-            if adjusted_assets:
+            if adjusted_assets and not _b_day_ready(us_open, dt):
+                # No model transaction: the already-held defensive BIL lots
+                # and risk lots mark close-to-close without an invented open.
+                prev_close = close_aligned.iloc[pos - 1]
+                cur_close = close_aligned.loc[dt]
+                for asset in adjusted_assets:
+                    old_removed = float((prev_removed or {}).get(asset, 0.0) or 0.0)
+                    new_removed = float(removed_w.get(asset, 0.0) or 0.0)
+                    if not np.isclose(old_removed,new_removed,rtol=0,atol=1e-12):raise RuntimeError('B blocked-day defense changed holdings')
+                    if old_removed>1e-12:gross_ret += old_removed*(_subb_price_return('BIL',prev_close,cur_close)-_subb_price_return(asset,prev_close,cur_close))
+            elif adjusted_assets:
                 open_row = _us_open_row(dt, ['BIL', *adjusted_assets], us_open, close_aligned, strict=strict_open_execution, context='Sub-B VolReg equity defense')
                 prev_close = close_aligned.iloc[pos - 1] if pos > 0 else close_aligned.loc[dt]
                 cur_close = close_aligned.loc[dt]
@@ -11783,7 +11910,7 @@ def _performance_report_filename(prefix, extension, context):
     return f"{prefix}_req_{stamp('requested_start')}_{stamp('requested_end')}_actual_{stamp('actual_start')}_{stamp('actual_end')}_{context['run_id']}.{extension}"
 
 def _write_performance_report_context(w, context):
-    w(f'> V8.1 初始组合权重 A/B/C = {_performance_combo_weight_label()}。B7.8与B7.9各占B初始资金的一半。\n\n')
+    w(f'> V8.1 初始组合权重 A/B/C = {_performance_combo_weight_label()}。B7.8/B7.9 初始占 B 的 40%/60%，均不加杠杆。\n\n')
     if 'Sub-A' in context.get('sleeve_return_ranges', {}):
         w(f'> Sub-A 计价口径：{CN_SA_MODEL_CLOCK_NOTE}\n\n')
     for name, reason in context.get('unavailable_returns', {}).items():
@@ -14075,7 +14202,7 @@ _BOT_SETTINGS = SettingsResponse(
     introduction_message=(
         '📊 **Strategy Signal V8.1**\n\n'
         f'组合初始权重 A/B/C = {_performance_combo_weight_label()}。'
-        'B7.8、B7.9 各分配一半 B 策略初始资金，并独立执行和扣费。\n\n'
+        'B7.8、B7.9 按 40/60 分配 B 策略初始资金，并独立执行和扣费。\n\n'
         '查询：**信号**、**实时信号**、**参数**、**实时参数**。\n'
         '历史查询示例：**表现 今年**、**净值曲线 过去两年**、**2025-03到2025-04的信号**。'
     ),
